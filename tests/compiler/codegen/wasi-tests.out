@@ -1,0 +1,79 @@
+//=== a-program-runs-under-wasmtime-1
+7 true wasi wasm32 32
+//=== a-program-runs-under-wasmtime-2
+7 true wasi wasm32 32
+//=== a-program-runs-under-wasmtime-3
+7 true wasi wasm32 32
+//=== an-existential-calls-its-witnesses-and-reaches-its-value-1
+plain 1 true 2
+//=== an-existential-calls-its-witnesses-and-reaches-its-value-2
+plain 1 true 2
+//=== tasks-run-on-the-one-thread-1
+43
+//=== tasks-run-on-the-one-thread-2
+43
+//=== tasks-run-on-the-one-thread-3
+43
+//=== a-trap-ends-the-module-as-an-abort-does-1
+//--- $ {python} -I ended.py "{sable}" run -q main.sb --target wasm32-wasi
+before
+fatal error: array index out of range
+  at main.sb:6:11
+aborted
+//=== a-trap-ends-the-module-as-an-abort-does-2
+//--- $ {python} -I ended.py "{sable}" run -q main.sb --target wasm32-wasip1-threads
+before
+fatal error: array index out of range
+  at main.sb:6:11
+aborted
+//=== a-trap-ends-the-module-as-an-abort-does-3
+//--- $ {python} -I ended.py "{sable}" run -q main.sb --target wasm32-wasip2
+before
+fatal error: array index out of range
+  at main.sb:6:11
+aborted
+//=== threads-run-on-wasi-threads
+1240 true true
+//=== a-tcp-connection-over-loopback-1
+2 3 4 | 127.0.0.1 true
+//=== a-tcp-connection-over-loopback-2
+'127.0.0.1:0' is not supported here
+//=== a-datagram-over-loopback-1
+2 true true
+//=== a-datagram-over-loopback-2
+'127.0.0.1:0' is not supported here
+//=== an-existentials-value-is-where-its-box-has-it-on-wasm32
+9.0 16.0
+true false false
+16.0 -3.0 -1.0
+6.75 12.0
+false true false
+-1.0 12.0 -1.0
+10.0 15.0
+false false true
+-1.0 -3.0 15.0
+//=== more-bytes-than-an-address-can-name-are-out-of-memory-1
+//--- $ {python} -I ended.py "{sable}" run -q main.sb --target wasm32-wasi
+before
+fatal error: out of memory
+aborted
+//=== more-bytes-than-an-address-can-name-are-out-of-memory-2
+//--- $ {python} -I ended.py "{sable}" run -q main.sb --target wasm32-wasi
+before
+fatal error: out of memory
+aborted
+//=== more-bytes-than-an-address-can-name-are-out-of-memory-3
+//--- $ {python} -I ended.py "{sable}" run -q main.sb --target wasm32-wasi
+before
+fatal error: out of memory
+aborted
+//=== a-lock-taken-again-by-its-holder-traps-1
+//--- $ {python} -I ended.py "{sable}" run -q main.sb --target wasm32-wasi
+held
+fatal error: a lock is taken that is held already: with one thread running every task, it would never be released
+aborted
+//=== a-lock-taken-again-by-its-holder-traps-2
+//--- $ {python} -I ended.py "{sable}" run -q main.sb --target wasm32-wasi
+held
+fatal error: a lock is taken that is held already: with one thread running every task, it would never be released
+aborted

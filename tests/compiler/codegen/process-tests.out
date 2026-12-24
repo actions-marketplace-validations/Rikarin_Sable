@@ -67,3 +67,11 @@ expected: 134 false true
 unexpected: 134 false true
 //=== an-expected-trap-is-no-crash-3
 expected: 134 false true
+//=== a-process-that-ends-while-its-pool-starts-says-nothing
+100
+//=== exit-leaves-the-globals-to-the-threads-that-still-run
+//--- exit 3
+//=== a-program-run-gives-the-bytes-it-wrote
+[65, 255, 0, 128, 195]
+true
+11

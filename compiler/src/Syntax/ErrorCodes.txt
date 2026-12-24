@@ -67,6 +67,7 @@ ERR_ModifierOnLocalDeclaration = 1016
 ERR_KeywordAsName = 1017
 ERR_ModifierBeforeParameterName = 1018
 ERR_SealedIsFinal = 1019
+ERR_ClosureOpensBody = 1020
 
 // ---- Name resolution (S2000-S2999) -----------------------------------
 ERR_DuplicateDeclaration = 2000
@@ -387,3 +388,7 @@ ERR_EndlessInstantiation = 7003
 ERR_InlineArrayTooLarge = 7004
 ERR_WitnessNotCompiledOnce = 7005
 ERR_OverridableGenericNotCompiledOnce = 7006
+
+// ---- Linking (S8000-S8999) -------------------------------------------
+// No library the program links has the function an @extern names (#1752).
+ERR_UndefinedCFunction = 8000

@@ -133,6 +133,51 @@ public struct Account {
 }
 struct Hidden { var x: Int }
 public fn take(_ h: Hidden?) { }
+//=== a-public-initialiser-subscript-or-operator-cannot-name-an-internal-type
+module M
+struct Hidden { init() { } }
+struct Oops: Error { }
+public struct Gauge {
+    let n: Int
+    public init(first: Hidden) { n = 1 }
+    init(second: Hidden) { n = 2 }
+    public init(third: Int) throws(Oops) { n = third }
+    public subscript(_ h: Hidden) -> Int { get { return n } }
+    public subscript(_ i: Int) -> Hidden { get { return Hidden() } }
+    public static subscript(_ h: Hidden[]) -> Int { get { return 1 } }
+    subscript(own h: Hidden) -> Int { get { return n } }
+    public static operator + (a: Gauge, b: Hidden) -> Gauge { return a }
+    public static operator - (a: Gauge, b: Gauge) -> Hidden { return Hidden() }
+}
+extension Gauge {
+    public init(fourth: Hidden?) { n = 4 }
+    public subscript(_ h: Hidden, _ i: Int) -> Int => n
+    public static operator * (a: Gauge, b: Hidden) -> Gauge { return a }
+}
+//=== a-public-protocols-requirements-cannot-name-an-internal-type
+module M
+struct Hidden { }
+public protocol Shown {
+    init(_ h: Hidden)
+    subscript(_ h: Hidden) -> Int { get }
+    static operator + (a: Self, b: Hidden) -> Self
+    fn f(_ h: Hidden)
+}
+protocol Kept {
+    init(_ h: Hidden)
+    subscript(_ h: Hidden) -> Int { get }
+}
+//=== an-internal-types-public-initialiser-may-name-an-internal-type
+module M
+struct Hidden { }
+struct Own {
+    public init(_ h: Hidden) { }
+    public subscript(_ h: Hidden) -> Int => 1
+    public static operator + (a: Own, b: Hidden) -> Own { return a }
+}
+extension Own {
+    public init(also h: Hidden) { }
+}
 //=== a-public-field-cannot-have-an-internal-type
 module M
 public struct Account {
@@ -193,3 +238,82 @@ extension Shape {
     fn both() -> Int => hand() + open()
 }
 fn uses(_ s: Shape) -> Int => s.open() + s.hand()
+
+//=== a-private-protocols-requirements-are-as-visible-as-it-is
+// #1811: one written 'private' is the protocol's own.
+module M
+private protocol P {
+    fn one() -> Int
+    var two: Int { get }
+    private fn three() -> Int
+}
+private fn f(_ p: any P) -> Int => p.one() + p.two
+private fn g<T: P>(_ p: T) -> Int => p.one() + p.two
+private fn h(_ p: any P) -> Int => p.three()
+struct Outer {
+    private protocol Q { fn four() -> Int }
+    private fn k(_ q: any Q) -> Int => q.four()
+}
+fn away(_ q: any Outer.Q) -> Int => q.four()
+//=== what-a-public-declaration-says-of-its-types-is-as-public
+// #1780
+module M
+struct Hidden { var x: Int = 0 }
+protocol Quiet { }
+class Inner { init() { } }
+public union U { A(Hidden), B(Int, many: Hidden[]), C }
+public fn given<T: Quiet>(_ t: T) { }
+public fn given<T>(_ t: T) where T: Quiet { }
+public fn same<S: Sequence>(_ s: S) where S.Element == Hidden { }
+public struct Box<T: Sendable & Quiet> { }
+public struct Case<T> where T: Quiet {
+    public init<S: Quiet>(_ s: S) { }
+    public subscript<S: Quiet>(_ s: S) -> Int => 1
+}
+public alias H = Hidden
+public alias Boxes<T: Quiet> = T[]
+public final class D: Inner { public override init() { super.init() } }
+public protocol Loud: Quiet { }
+public protocol Made {
+    associatedtype Part: Quiet
+    associatedtype Other = Hidden
+    fn part() -> Part
+}
+public struct Pair<T> { }
+extension Pair where T: Quiet {
+    fn mine() { }
+    public fn all() { }
+}
+extension Pair where T == Hidden {
+    public var one: Int => 1
+}
+extension<T: Quiet> T[] {
+    public fn quiet() { }
+}
+//=== what-is-no-more-seen-than-its-types-may-name-them
+//@ check: clean
+module M
+struct Hidden { var x: Int = 0 }
+protocol Quiet { }
+class Inner { init() { } }
+union U { A(Hidden) }
+fn given<T: Quiet>(_ t: T) { }
+alias H = Hidden
+class D: Inner { override init() { super.init() } }
+public struct Seen: Quiet {
+    alias Mine = Hidden
+    union Part { A(Hidden) }
+    fn given<T: Quiet>(_ t: T) { }
+}
+public struct Pair<T> { }
+extension Pair where T: Quiet {
+    fn mine() { }
+}
+extension Pair: Quiet where T: Quiet { }
+public fn outer() {
+    alias Here = Hidden
+    fn inner<T: Quiet>(_ t: T) { }
+    inner(Seen())
+    let h = Here(x: 1)
+    print(h.x)
+}

@@ -129,17 +129,47 @@ static char *local_directory(bool any) {
     return strdup(path);
 }
 
+// The number of the group of the name, or IO_FAILED. Its record names every
+// member, which of a directory service's group are hundreds, so the room for
+// it grows while there is too little, to 1 MiB; it starts at 'room', of
+// which the tests give a few bytes, or for 0 at what the system says is
+// usual. Not static, for them (LocalStreamTests).
+#define GROUP_ROOM_MOST ((size_t)1 << 20)
+
+int64_t sable_ipc_group_id(const char *name, int64_t room) {
+    long usual = room > 0 ? (long)room : sysconf(_SC_GETGR_R_SIZE_MAX);
+    for (size_t size = usual > 0 ? (size_t)usual : 4096;; size *= 2) {
+        struct group entry, *found = NULL;
+        char *names = malloc(size);
+        if (names == NULL) {
+            return ipc_fail_with(ENOMEM);
+        }
+
+        int code;
+        do {
+            code = getgrnam_r(name, &entry, names, size, &found);
+        } while (code == EINTR);
+        int64_t id = code == 0 && found != NULL ? (int64_t)found->gr_gid : -1;
+        free(names);
+        if (id >= 0) {
+            return id;
+        }
+
+        // Too little room, which is no failure of the group's.
+        if (code != ERANGE || size >= GROUP_ROOM_MOST) {
+            return ipc_fail_with(code != 0 && code != ENOENT && code != ESRCH ? code : ENXIO);
+        }
+    }
+}
+
 static bool local_share(const char *path, const char *group) {
-    struct group entry, *found = NULL;
-    char room[4096];
-    int code = getgrnam_r(group, &entry, room, sizeof room, &found);
-    if (code != 0 || found == NULL) {
-        ipc_fail_with(code != 0 && code != ENOENT && code != ESRCH ? code : ENXIO);
+    int64_t id = sable_ipc_group_id(group, 0);
+    if (id < 0) {
         return false;
     }
 
     // Another's group, of which this user is no member: EPERM.
-    if (chown(path, (uid_t)-1, found->gr_gid) != 0 || chmod(path, 0660) != 0) {
+    if (chown(path, (uid_t)-1, (gid_t)id) != 0 || chmod(path, 0660) != 0) {
         ipc_fail();
         return false;
     }
@@ -204,6 +234,29 @@ static void ipc_object_name(const char *name, char path[64]) {
     snprintf(path, 64, "/%s", name);
 }
 
+// The memory's size set, and on Linux its pages had: what makes a file of
+// /dev/shm longer reserves nothing, and a page the file system has no room for
+// (a container's has 64 MB) is a SIGBUS when it is first written.
+static bool shared_resize(int fd, int64_t size) {
+    if (ftruncate(fd, (off_t)size) != 0) {
+        return false;
+    }
+
+#if defined(__linux__) && !defined(__ANDROID__)
+    int code;
+    do {
+        code = posix_fallocate(fd, 0, (off_t)size);
+    } while (code == EINTR);
+    // A kernel, or a sandbox's, that reserves none for a file of the kind
+    // leaves it as it was before.
+    if (code != 0 && code != EOPNOTSUPP && code != ENOSYS) {
+        errno = code;
+        return false;
+    }
+#endif
+    return true;
+}
+
 static PlatformHandle shared_open(const char *name, int64_t size, bool create, int64_t *actual) {
     char path[64];
     ipc_object_name(name, path);
@@ -217,7 +270,7 @@ static PlatformHandle shared_open(const char *name, int64_t size, bool create, i
 
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     struct stat info;
-    if ((create && ftruncate(fd, (off_t)size) != 0) || fstat(fd, &info) != 0) {
+    if ((create && !shared_resize(fd, size)) || fstat(fd, &info) != 0) {
         int code = errno;
         close(fd);
         if (create) {
@@ -275,10 +328,36 @@ static int semaphore_try(PlatformHandle semaphore) {
     }
 }
 
+// All of them or none: what would be too many is refused before any is given
+// back, where the system says how many there are (macOS does not), and else,
+// or where another process gave some back meanwhile, those given are taken
+// again.
 static bool semaphore_release(PlatformHandle semaphore, int64_t count) {
+    sem_t *given = (sem_t *)semaphore;
+    int64_t there = 0;
+#if !defined(__APPLE__)
+    int value;
+    if (sem_getvalue(given, &value) == 0 && value > 0) {
+        there = value;
+    }
+#endif
+    if (count > (int64_t)SEM_VALUE_MAX - there) {
+        ipc_fail_with(EOVERFLOW);
+        return false;
+    }
+
     for (int64_t i = 0; i < count; i++) {
-        if (sem_post((sem_t *)semaphore) != 0) {
-            ipc_fail();
+        if (sem_post(given) != 0) {
+            int code = errno;
+            while (i > 0) {
+                if (sem_trywait(given) == 0) {
+                    i--;
+                } else if (errno != EINTR) {
+                    break;
+                }
+            }
+
+            ipc_fail_with(code);
             return false;
         }
     }
@@ -486,6 +565,11 @@ static bool serial_open(const char *name, const SerialSettings *settings, Platfo
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         ipc_fail();
+        // Another program has it (TIOCEXCL, below): refused, as Windows says.
+        if (errno == EBUSY) {
+            net_last_failure.kind = NET_ERROR_PERMISSION;
+        }
+
         return false;
     }
 
@@ -936,14 +1020,18 @@ static int connections_list(int protocol, PlatformConnection **rows) {
     *rows = NULL;
     int count = 0, capacity = 0, known = 0;
     ConnectionInode *inodes = NULL;
+    bool any = false;
+    int failure = 0;
     for (int six = 0; six < 2; six++) {
         char path[32];
         snprintf(path, sizeof path, "/proc/net/%s%s", protocol == 6 ? "tcp" : "udp", six ? "6" : "");
         FILE *file = fopen(path, "rb");
         if (file == NULL) {
+            failure = failure != 0 ? failure : errno;
             continue;
         }
 
+        any = true;
         // sl, local, remote, state, queues, timer, retransmits, uid,
         // timeout, inode.
         char line[512];
@@ -987,6 +1075,12 @@ static int connections_list(int protocol, PlatformConnection **rows) {
         fclose(file);
     }
 
+    // One family may be missing; with neither, /proc is not to be read
+    // (Android's apps, a sandbox), and nothing is known.
+    if (!any) {
+        return ipc_fail_with(failure);
+    }
+
     // NetworkStatistics says the process of TCP's alone.
     if (known > 0 && protocol == 6) {
         connections_owners(*rows, inodes, known);
@@ -994,6 +1088,32 @@ static int connections_list(int protocol, PlatformConnection **rows) {
 
     free(inodes);
     return count;
+}
+
+// UDP's counters of IPv6, which the kernel keeps apart in /proc/net/snmp6, a
+// name and its value a line, added to IPv4's. (TCP's are of both already.)
+static void protocol_counters_six(int64_t counters[8]) {
+    static const char *const wanted[] = { "Udp6InDatagrams", "Udp6OutDatagrams", "Udp6NoPorts", "Udp6InErrors" };
+    FILE *file = fopen("/proc/net/snmp6", "r");
+    if (file == NULL) {
+        return;
+    }
+
+    char line[256], name[64];
+    long long value;
+    while (fgets(line, sizeof line, file) != NULL) {
+        if (sscanf(line, "%63s %lld", name, &value) != 2) {
+            continue;
+        }
+
+        for (int i = 0; i < 4; i++) {
+            if (strcmp(wanted[i], name) == 0) {
+                counters[i] = (counters[i] < 0 ? 0 : counters[i]) + value;
+            }
+        }
+    }
+
+    fclose(file);
 }
 
 // The value under the name in /proc/net/snmp's lines of the protocol: a
@@ -1039,6 +1159,10 @@ static bool protocol_counters(int protocol, int64_t counters[8]) {
 
         name = strtok_r(NULL, " \n", &name_state);
         value = strtok_r(NULL, " \n", &value_state);
+    }
+
+    if (protocol != 6) {
+        protocol_counters_six(counters);
     }
 
     return true;
@@ -1242,7 +1366,8 @@ static bool protocol_counters(int protocol, int64_t counters[8]) {
         counters[4] = stats.tcps_rcvtotal;
         counters[5] = stats.tcps_sndtotal;
         counters[6] = stats.tcps_sndrexmitpack;
-        counters[7] = stats.tcps_sndctrl;
+        // Resets have no count of their own: tcps_sndctrl is of every SYN,
+        // FIN and RST.
         return true;
     }
 

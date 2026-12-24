@@ -193,15 +193,35 @@ static PSID group_sid(const char *name) {
     return sid;
 }
 
-// Who may open the pipe: this user alone (a DACL of one ACE, its SID's),
-// this user and a group's members (another ACE, to read and write), or,
-// NULL, as the system's default has it. The descriptor and its ACL are one
-// block, which the caller frees.
-static PSECURITY_DESCRIPTOR local_security(int flags, const char *group) {
-    if ((flags & (LOCAL_CURRENT_USER | LOCAL_GROUP)) == 0) {
+// Every user who signed in (Authenticated Users: not Guest, nor who gave no
+// name), as a SID in memory the caller frees; NULL failing.
+static PSID signed_in_users(void) {
+    DWORD size = SECURITY_MAX_SID_SIZE;
+    PSID sid = malloc(size);
+    if (sid == NULL) {
+        sable_trap("out of memory");
+    }
+
+    if (!CreateWellKnownSid(WinAuthenticatedUserSid, NULL, sid, &size)) {
+        ipc_fail();
+        free(sid);
         return NULL;
     }
 
+    return sid;
+}
+
+// What a client does with a pipe: reads and writes it. Not GENERIC_WRITE,
+// whose FILE_APPEND_DATA is on a pipe FILE_CREATE_PIPE_INSTANCE, the right
+// to make another instance of it and answer the clients meant for its server.
+#define LOCAL_CLIENT_ACCESS ((FILE_GENERIC_READ | FILE_GENERIC_WRITE) & ~(DWORD)FILE_CREATE_PIPE_INSTANCE)
+
+// Who may open the pipe: this user alone (a DACL of one ACE, its SID's), or
+// this user and a group's members, or any user who signed in (another ACE,
+// of LOCAL_CLIENT_ACCESS). The system's default, which lets every user read
+// and none write, is none of these. The descriptor and its ACL are one block,
+// which the caller frees; NULL failing.
+static PSECURITY_DESCRIPTOR local_security(int flags, const char *group) {
     PSID sid = current_user();
     if (sid == NULL) {
         ipc_fail();
@@ -209,8 +229,8 @@ static PSECURITY_DESCRIPTOR local_security(int flags, const char *group) {
     }
 
     PSID members = NULL;
-    if (flags & LOCAL_GROUP) {
-        members = group_sid(group);
+    if ((flags & LOCAL_CURRENT_USER) == 0) {
+        members = flags & LOCAL_GROUP ? group_sid(group) : signed_in_users();
         if (members == NULL) {
             free(sid);
             return NULL;
@@ -229,7 +249,7 @@ static PSECURITY_DESCRIPTOR local_security(int flags, const char *group) {
     PACL acl = (PACL)(block + at);
     bool made = InitializeSecurityDescriptor(descriptor, SECURITY_DESCRIPTOR_REVISION) && InitializeAcl(acl, acl_size, ACL_REVISION)
                 && AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, sid)
-                && (members == NULL || AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_READ | GENERIC_WRITE, members))
+                && (members == NULL || AddAccessAllowedAce(acl, ACL_REVISION, LOCAL_CLIENT_ACCESS, members))
                 && SetSecurityDescriptorDacl(descriptor, TRUE, acl, FALSE);
     if (!made) {
         ipc_fail();
@@ -256,7 +276,7 @@ static bool local_share(const char *path, const char *group) {
 static PlatformPipe local_listen(const char *name, int flags, const char *group, bool first) {
     wchar_t *path = ipc_wide_name(L"\\\\.\\pipe\\", name);
     PSECURITY_DESCRIPTOR descriptor = local_security(flags, group);
-    if ((flags & (LOCAL_CURRENT_USER | LOCAL_GROUP)) && descriptor == NULL) {
+    if (descriptor == NULL) {
         free(path);
         return IO_FAILED;
     }
@@ -265,7 +285,7 @@ static PlatformPipe local_listen(const char *name, int flags, const char *group,
     DWORD mode = flags & LOCAL_MESSAGES ? PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE : PIPE_TYPE_BYTE | PIPE_READMODE_BYTE;
     HANDLE pipe = CreateNamedPipeW(path, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
         mode | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, PIPE_UNLIMITED_INSTANCES, WIN_PIPE_BUFFER, WIN_PIPE_BUFFER, 0,
-        descriptor == NULL ? NULL : &security);
+        &security);
     DWORD code = GetLastError();
     free(path);
     free(descriptor);
@@ -352,7 +372,7 @@ static bool owned_by_current_user(HANDLE pipe) {
 
 static PlatformPipe local_connect(const char *name, int flags) {
     wchar_t *path = ipc_wide_name(L"\\\\.\\pipe\\", name);
-    HANDLE pipe = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+    HANDLE pipe = CreateFileW(path, LOCAL_CLIENT_ACCESS, 0, NULL, OPEN_EXISTING,
         FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
     DWORD code = GetLastError();
     free(path);
@@ -476,21 +496,41 @@ static bool semaphore_remove(const char *name) {
 // the file is removed as it closes, and the next to lock makes it again; a
 // lock never leaves a file in the temporary directory (#935). One opened
 // while the last holder's closing removes it is denied for that moment: it
-// is tried again, once, after it.
+// is tried again, once, after it, and is another's still if it is being
+// removed then too, by whoever held it between (#1888).
+static HANDLE lock_open(const wchar_t *path, DWORD *code, bool *removing) {
+    typedef LONG(NTAPI * LastStatusCall)(void);
+    LastStatusCall last_status = (LastStatusCall)(void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetLastNtStatus");
+    HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE | DELETE, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    // Windows' code is the same for a directory that may not be written; the
+    // kernel's, which it was made from, is STATUS_DELETE_PENDING, or
+    // STATUS_FILE_DELETED where the removal was done as this opened it.
+    LONG status = last_status == NULL ? 0 : last_status();
+    *code = GetLastError();
+    *removing = file == INVALID_HANDLE_VALUE && *code == ERROR_ACCESS_DENIED && (status == (LONG)0xC0000056 || status == (LONG)0xC0000123);
+    return file;
+}
+
 static PlatformHandle lock_try(const char *path) {
     wchar_t *wide = to_wide_path(path);
-    DWORD flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE;
-    HANDLE file = CreateFileW(wide, GENERIC_READ | GENERIC_WRITE | DELETE, 0, NULL, OPEN_ALWAYS, flags, NULL);
-    DWORD code = GetLastError();
-    if (file == INVALID_HANDLE_VALUE && code == ERROR_ACCESS_DENIED) {
+    DWORD code;
+    bool removing;
+    HANDLE file = lock_open(wide, &code, &removing);
+    if (removing) {
         Sleep(1);
-        file = CreateFileW(wide, GENERIC_READ | GENERIC_WRITE | DELETE, 0, NULL, OPEN_ALWAYS, flags, NULL);
-        code = GetLastError();
+        file = lock_open(wide, &code, &removing);
+    }
+
+    // Windows Server says it in other ways too, now and then: what may not be
+    // written is denied each time, and a removal is over by then.
+    for (int tries = 0; tries < 10 && file == INVALID_HANDLE_VALUE && !removing && code == ERROR_ACCESS_DENIED; tries++) {
+        Sleep(1);
+        file = lock_open(wide, &code, &removing);
     }
 
     free(wide);
     if (file == INVALID_HANDLE_VALUE) {
-        return code == ERROR_SHARING_VIOLATION ? IO_WOULD_BLOCK : ipc_fail_with(code);
+        return removing || code == ERROR_SHARING_VIOLATION ? IO_WOULD_BLOCK : ipc_fail_with(code);
     }
 
     return (PlatformHandle)file;
@@ -811,10 +851,13 @@ static char *serial_names(void) {
             wchar_t value[256], data[256];
             DWORD value_length = sizeof value / sizeof *value, data_size = sizeof data - sizeof *data, type = 0;
             LONG result = RegEnumValueW(key, index, value, &value_length, NULL, &type, (BYTE *)data, &data_size);
-            if (result == ERROR_NO_MORE_ITEMS) {
+            // The end, or an error that the next one would give again, as of a
+            // key deleted meanwhile.
+            if (result != ERROR_SUCCESS && result != ERROR_MORE_DATA) {
                 break;
             }
 
+            // One too long to be a port's, or no text.
             if (result != ERROR_SUCCESS || type != REG_SZ) {
                 continue;
             }
@@ -1011,19 +1054,26 @@ static void ipc_address_from(int family, const void *address, DWORD scope, DWORD
     }
 }
 
-// The table the system gives, of the family: in memory the caller frees.
-static void *connection_table(int protocol, ULONG family) {
+// The table the system gives, of the family: in memory the caller frees; or
+// NULL, and why in 'result'.
+static void *connection_table(int protocol, ULONG family, DWORD *result) {
     DWORD size = 0;
     void *table = NULL;
-    DWORD result = ERROR_INSUFFICIENT_BUFFER;
-    for (int tries = 0; tries < 4 && result == ERROR_INSUFFICIENT_BUFFER; tries++) {
+    *result = ERROR_INSUFFICIENT_BUFFER;
+    for (int tries = 0; tries < 16 && *result == ERROR_INSUFFICIENT_BUFFER; tries++) {
         free(table);
+        // With room for what comes between one call and the next.
+        size += size / 4;
         table = size == 0 ? NULL : malloc(size);
-        result = protocol == 6 ? GetExtendedTcpTable(table, &size, FALSE, family, TCP_TABLE_OWNER_PID_ALL, 0)
+        if (table == NULL && size != 0) {
+            sable_trap("out of memory");
+        }
+
+        *result = protocol == 6 ? GetExtendedTcpTable(table, &size, FALSE, family, TCP_TABLE_OWNER_PID_ALL, 0)
                                : GetExtendedUdpTable(table, &size, FALSE, family, UDP_TABLE_OWNER_PID, 0);
     }
 
-    if (result != NO_ERROR) {
+    if (*result != NO_ERROR) {
         free(table);
         return NULL;
     }
@@ -1035,9 +1085,17 @@ static int connections_list(int protocol, PlatformConnection **rows) {
     *rows = NULL;
     int count = 0, capacity = 0;
     for (int six = 0; six < 2; six++) {
-        void *table = connection_table(protocol, six ? AF_INET6 : AF_INET);
+        DWORD result;
+        void *table = connection_table(protocol, six ? AF_INET6 : AF_INET, &result);
         if (table == NULL) {
-            continue;
+            // A family the system does not have has no connections.
+            if (result == ERROR_NOT_SUPPORTED) {
+                continue;
+            }
+
+            free(*rows);
+            *rows = NULL;
+            return ipc_fail_with(result);
         }
 
         DWORD entries = *(DWORD *)table;
@@ -1091,57 +1149,71 @@ static bool protocol_counters(int protocol, int64_t counters[8]) {
         counters[i] = protocol == 6 || i < 4 ? 0 : -1;
     }
 
+    // A segment and a datagram are counted in 64 bits, the rest in 32.
     bool any = false;
+    DWORD failure = ERROR_NOT_SUPPORTED;
     for (int six = 0; six < 2; six++) {
         ULONG family = six ? AF_INET6 : AF_INET;
+        DWORD result;
         if (protocol == 6) {
-            MIB_TCPSTATS stats;
-            if (GetTcpStatisticsEx(&stats, family) != NO_ERROR) {
-                continue;
+            MIB_TCPSTATS2 stats;
+            result = GetTcpStatisticsEx2(&stats, family);
+            if (result == NO_ERROR) {
+                counters[0] += stats.dwActiveOpens;
+                counters[1] += stats.dwPassiveOpens;
+                counters[2] += stats.dwAttemptFails;
+                counters[3] += stats.dwCurrEstab;
+                counters[4] += (int64_t)stats.dw64InSegs;
+                counters[5] += (int64_t)stats.dw64OutSegs;
+                counters[6] += stats.dwRetransSegs;
+                counters[7] += stats.dwOutRsts;
             }
-
-            counters[0] += stats.dwActiveOpens;
-            counters[1] += stats.dwPassiveOpens;
-            counters[2] += stats.dwAttemptFails;
-            counters[3] += stats.dwCurrEstab;
-            counters[4] += stats.dwInSegs;
-            counters[5] += stats.dwOutSegs;
-            counters[6] += stats.dwRetransSegs;
-            counters[7] += stats.dwOutRsts;
         } else {
-            MIB_UDPSTATS stats;
-            if (GetUdpStatisticsEx(&stats, family) != NO_ERROR) {
-                continue;
+            MIB_UDPSTATS2 stats;
+            result = GetUdpStatisticsEx2(&stats, family);
+            if (result == NO_ERROR) {
+                counters[0] += (int64_t)stats.dw64InDatagrams;
+                counters[1] += (int64_t)stats.dw64OutDatagrams;
+                counters[2] += stats.dwNoPorts;
+                counters[3] += stats.dwInErrors;
             }
-
-            counters[0] += stats.dwInDatagrams;
-            counters[1] += stats.dwOutDatagrams;
-            counters[2] += stats.dwNoPorts;
-            counters[3] += stats.dwInErrors;
         }
 
-        any = true;
+        // A family the system does not have counts nothing.
+        any = any || result == NO_ERROR;
+        failure = result == NO_ERROR || result == ERROR_NOT_SUPPORTED ? failure : result;
     }
 
-    if (!any) {
-        ipc_fail();
+    // Half of them would say less than there is.
+    if (!any || failure != ERROR_NOT_SUPPORTED) {
+        ipc_fail_with(failure);
+        return false;
     }
 
-    return any;
+    return true;
 }
 
 // ---- The diagnostics endpoint ----------------------------------------------
 
 // A named pipe, named for the process, local clients only: 'sable diag'
-// finds it by the pid. One instance, which each connection uses in turn.
+// finds it by the pid. One instance, which each connection uses in turn, and
+// this user's alone, as the POSIX one is: by the system's default another
+// user may open it to read, and hold it.
 static intptr_t diagnostics_listen(int64_t pid, char *path, size_t size) {
     int written = snprintf(path, size, "\\\\.\\pipe\\sable-diagnostics-%lld", (long long)pid);
     if (written < 0 || (size_t)written >= size) {
         return -1;
     }
 
+    PSECURITY_DESCRIPTOR descriptor = local_security(LOCAL_CURRENT_USER, NULL);
+    if (descriptor == NULL) {
+        return -1;
+    }
+
+    SECURITY_ATTRIBUTES security = { sizeof security, descriptor, FALSE };
     HANDLE pipe = CreateNamedPipeA(path, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 64 * 1024, 4096, 0, NULL);
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 64 * 1024, 4096, 0, &security);
+    free(descriptor);
     return pipe == INVALID_HANDLE_VALUE ? -1 : (intptr_t)pipe;
 }
 

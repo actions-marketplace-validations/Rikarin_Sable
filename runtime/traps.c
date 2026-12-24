@@ -86,7 +86,7 @@ _Noreturn static void stop_with(int status) {
 
     fflush(stdout);
     fflush(stderr);
-    _Exit(status);
+    stop_at_once(status);
 }
 
 // ---- Catching ---------------------------------------------------------------
@@ -111,6 +111,9 @@ typedef struct PanicCatch {
     int64_t accesses;
     int32_t release_nesting;
     int32_t epoch_depth;
+    int32_t images; // images_held, objects.c
+    int64_t registering_image;
+    int64_t describing, described_once; // metadata.c's
     const char *trap_site;
     // The trap, once caught: its message and place copied (they may be in
     // the frames dropped), and the frames of the calls that led to it.

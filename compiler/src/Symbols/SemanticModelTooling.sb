@@ -454,6 +454,52 @@ extension SemanticModel {
         return called
     }
 
+    /// The field that a pattern's field names, in 'case Point { x: let a }'
+    /// or alone, 'let { x } = p', where the token declares the local too.
+    fn fieldNamed(by token: SyntaxToken) -> FieldSymbol? {
+        let model = modelFor(token.span.start)
+        var outer = token.parent?.parent
+        while let node = outer {
+            if RecordPatternSyntax.cast(node) != none {
+                return SemanticModel.recordPattern(model.getBoundNode(node), node)?.fields.first(where: { $0.field.name == token.name })?.field
+            }
+
+            outer = node.parent
+        }
+
+        return none
+    }
+
+    /// The pattern's field that a token is all of, '{ x }', which names a
+    /// field and declares a local of its name.
+    public static fn shorthandField(_ token: SyntaxToken) -> FieldPatternSyntax? {
+        guard let parent = token.parent, let field = FieldPatternSyntax.cast(parent), field.colonToken == none, field.nameToken == token else {
+            return none
+        }
+
+        return field
+    }
+
+    /// The record pattern written at 'syntax', in what it is bound to: under
+    /// the test an optional or a union it is matched against asks first.
+    static fn recordPattern(_ bound: BoundNode?, _ syntax: SyntaxNode) -> BoundRecordPattern? {
+        guard let node = bound, node.syntax == syntax else {
+            return none
+        }
+
+        if let found = node as? BoundRecordPattern {
+            return found
+        }
+
+        for child in node.children {
+            if let found = SemanticModel.recordPattern(child, syntax) {
+                return found
+            }
+        }
+
+        return none
+    }
+
     /// The symbol an identifier token names, as a declaration or as a use.
     /// A keyword names one where it stands as a name: a soft keyword
     /// anywhere, a reserved one ('region') as a member's name after '.' or a
@@ -519,6 +565,11 @@ extension SemanticModel {
             }
         }
 
+        // 'case Point { x: let a }': so does a pattern's label.
+        if let parent = token.parent, let labelled = FieldPatternSyntax.cast(parent), labelled.colonToken != none, labelled.nameToken == token {
+            return fieldNamed(by: token)
+        }
+
         // '@Docs("…")': the attribute's name names its type.
         if let parent = token.parent, let simple = SimpleNameTypeSyntax.cast(parent), simple.identifier == token,
             let above = parent.parent, let attribute = AttributeSyntax.cast(above), attribute.name.node == parent {
@@ -531,8 +582,36 @@ extension SemanticModel {
             }
         }
 
+        // '@fuzz(mutator: f)': no expression of any code's, but f's name.
+        if let mutator = fuzzMutatorNamed(by: token) {
+            return mutator
+        }
+
         // A local or a pattern's binding at its declaration.
         return model.localDeclaredBy(token)
+    }
+
+    /// The function a name is of in '@fuzz(mutator: f)', the one attribute
+    /// whose argument names a function without being bound as code.
+    fn fuzzMutatorNamed(by token: SyntaxToken) -> FunctionSymbol? {
+        guard let name = token.parent, IdentifierNameSyntax.cast(name) != none else {
+            return none
+        }
+
+        var at = name.parent
+        while let node = at {
+            if let attribute = AttributeSyntax.cast(node) {
+                return Compilation.attributeName(attribute) == "fuzz" ? compilation.fuzzMutator(attribute, tree) : none
+            }
+
+            if ExpressionSyntax.cast(node) != none || StatementSyntax.cast(node) != none || DeclarationSyntax.cast(node) != none {
+                return none
+            }
+
+            at = node.parent
+        }
+
+        return none
     }
 
     /// Whether a reserved keyword stands as a name: a member's after '.'
@@ -728,7 +807,9 @@ extension SemanticModel {
                 continue
             }
 
-            if SemanticModel.sameSymbol(getSymbolOfToken(token), symbol) {
+            // '{ x }' in a pattern names the field and declares the local.
+            if SemanticModel.sameSymbol(getSymbolOfToken(token), symbol)
+                || symbol is FieldSymbol && SemanticModel.shorthandField(token) != none && SemanticModel.sameSymbol(fieldNamed(by: token), symbol) {
                 found.append(token.span)
             }
         }

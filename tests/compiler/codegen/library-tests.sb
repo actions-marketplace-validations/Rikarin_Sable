@@ -528,7 +528,7 @@ fn main() {
     print(Environment.variable("SABLE_SURELY_UNSET") ?? "unset")
     print(Environment.arguments().count)
     var total = 0
-    while let line = Console.readLine() {
+    while let line = try! Console.readLine() {
         total += line.toInt() ?? 0
     }
     print(total)
@@ -635,7 +635,7 @@ fn main() {
     print(Environment.knownFolder(.Cache, on: .MacOS, home: home, variables: variables)!)
     print(Platform.operatingSystem.name == Platform.os && Platform.architecture.name == Platform.arch)
     print(Platform.processorCount > 0 && Platform.pageSize > 0 && !Platform.userName.isEmpty)
-    print(Environment.temporaryDirectory.isAbsolute && Environment.currentDirectory.isAbsolute)
+    print(Environment.temporaryDirectory.isAbsolute && Environment.currentDirectory!.isAbsolute)
     print(DottedVersion.leading(in: "10.0.22631.4602-x").build)
 }
 //=== mapped-files-and-pipes-agree-both-ways
@@ -905,9 +905,9 @@ fn main() {
     } catch {
         print(error.description())
     }
-    let start = Process.currentDirectory()
+    let start = Process.currentDirectory()!
     print(Process.changeDirectory("/"))
-    print(Process.currentDirectory())
+    print(Process.currentDirectory()!)
     print(Process.changeDirectory("/surely/not/here"))
     print(Process.changeDirectory(start))
     print(Process.id() > 0)
@@ -936,9 +936,9 @@ fn main() {
     } catch {
         print(error.description())
     }
-    let start = Process.currentDirectory()
+    let start = Process.currentDirectory()!
     print(Process.changeDirectory("/"))
-    print(Process.currentDirectory())
+    print(Process.currentDirectory()!)
     print(Process.changeDirectory("/surely/not/here"))
     print(Process.changeDirectory(start))
     print(Process.id() > 0)
@@ -967,9 +967,9 @@ fn main() {
     } catch {
         print(error.description())
     }
-    let start = Process.currentDirectory()
+    let start = Process.currentDirectory()!
     print(Process.changeDirectory("/"))
-    print(Process.currentDirectory())
+    print(Process.currentDirectory()!)
     print(Process.changeDirectory("/surely/not/here"))
     print(Process.changeDirectory(start))
     print(Process.id() > 0)
@@ -1009,7 +1009,7 @@ fn show(_ text: String) {
 
 @main
 fn main() {
-    show(Console.readLine() ?? "")
+    show(try! Console.readLine() ?? "")
     show(Environment.arguments()[0])
     show(Environment.variable("SABLE_BYTES") ?? "")
 }

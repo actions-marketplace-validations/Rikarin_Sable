@@ -39,6 +39,12 @@ extension FunctionLowering {
             return endEvaluated(heldNodes, none)
         }
 
+        // One lent an element of an array, or an existential, opened for it:
+        // what is evaluated after that first (#1715).
+        if !evaluateBeforeLending(given, &heldNodes) {
+            return endEvaluated(heldNodes, none)
+        }
+
         // 'a > b' by a generic '<', called with 'b' first: 'a' evaluated
         // before it all the same (#1122).
         if given.swapsOperands && given.arguments.count == 2 && !evaluateFirst(given.arguments[1], before: given.arguments[0], &heldNodes) {
@@ -364,6 +370,16 @@ extension FunctionLowering {
                 return fromBytes(call)
             }
 
+            // 'T()' where the T declares no initialiser: the one the compiler
+            // gives it has no code of its own to call, and makes the value
+            // here (#1867).
+            if witnessFunction.functionKind == .Initializer && witnessFunction.isSynthesized, let written = call.receiver as? BoundTypeExpression {
+                let made = sub(written.referencedType)
+                let rebuilt = BoundCall(call.syntax, none, witnessFunction, call.arguments, type: made)
+                rebuilt.substitution = .forType(made)
+                return expression(rebuilt)
+            }
+
             callee = witnessFunction
         }
 
@@ -396,7 +412,11 @@ extension FunctionLowering {
         // given the metadata of the type it builds, made at run time.
         // S7003 when it cannot be compiled once.
         let recursion = SilGen.isGeneric(callee) && !mentionsMetadata && generator.growsWithoutEnd(callee, callSubstitution(call, callee))
-        if recursion {
+
+        // A '@polymorphic' function that asks its type parameter for what a
+        // box has not, a static member or an initialiser (#1701).
+        let onceByMetadata = callee.isPolymorphic && SilGen.isGeneric(callee) && !SilGen.servesInBoxes(callee)
+        if recursion || onceByMetadata {
             generator.noteOpening()
         }
 
@@ -410,7 +430,7 @@ extension FunctionLowering {
             return none
         }
 
-        if SilGen.isGeneric(callee), let shape = callsUnspecialised(callee, bound, call.syntax, recursion: recursion, always: throughSlot) {
+        if SilGen.isGeneric(callee), let shape = callsUnspecialised(callee, bound, call.syntax, recursion: recursion, always: throughSlot || onceByMetadata) {
             // One instance for every type (#297): boxes, metadata and witness tables.
             genericShape = shape
             unspecialised = true
@@ -505,8 +525,8 @@ extension FunctionLowering {
                     // A local the callee knows only as Self: lent where it is.
                     selfArgument = lentInPlace
                 } else {
-                    selfArgument = borrow(receiver)
-                    if let borrowed = selfArgument {
+                    if let lent = borrow(receiver) {
+                        let borrowed = keptForResult(receiver, lent, type.result)
                         borrows.append(borrowed)
                         selfArgument = asSliceReceiver(borrowed, type.parameters[0], &borrows)
                     }
@@ -526,7 +546,10 @@ extension FunctionLowering {
                     selfArgument = hold(captured)
                 }
 
-                if let held = selfArgument, isOwned(held) {
+                // One lent here ends with the call, as an owned one does: left
+                // on the temporaries, it would end after an 'if' the call is
+                // in, where it need not have begun (#1711).
+                if let held = selfArgument, isOwned(held) || selfValue == none && held is LoadBorrowInst {
                     borrows.append(held)
                 }
 
@@ -953,6 +976,11 @@ extension FunctionLowering {
             return missing(call, "initialising '\(sub(call.type).toDisplayString())'")
         }
 
+        // Made through 'init()', which says none of them.
+        if call.arguments.isEmpty && !structType.fields.isEmpty {
+            return madeOfInitialValues(call, structType)
+        }
+
         guard let fields = evaluate(call.arguments) else {
             return none
         }
@@ -969,6 +997,34 @@ extension FunctionLowering {
         for i in 0..<fields.count {
             let fieldType = structType.fields[i].type
             stored.append(intoField(fieldType, asFunction(fields[i], fieldType)))
+        }
+
+        return emit(StructInst(structType, stored))
+    }
+
+    /// A struct each of whose fields has an initial value, made of those.
+    fn madeOfInitialValues(_ call: BoundCall, _ structType: StructType) -> SilValue? {
+        guard let owner = sub(call.type) as? NamedTypeSymbol else {
+            return missing(call, "initialising '\(sub(call.type).toDisplayString())'")
+        }
+
+        var stored: SilValue[] = []
+        for member in owner.originalDefinition.members {
+            guard let field = member as? FieldSymbol, !field.isStatic && !field.isComputed else {
+                continue
+            }
+
+            guard stored.count < structType.fields.count, let initial = generator.fieldInitializer(field),
+                let value = asOwner(owner, { evaluate([initial])?.first }) else {
+                for each in stored {
+                    destroy(each)
+                }
+
+                return missing(call, "a memberwise initialiser that leaves a field to its default")
+            }
+
+            let fieldType = structType.fields[stored.count].type
+            stored.append(intoField(fieldType, asFunction(value, fieldType)))
         }
 
         return emit(StructInst(structType, stored))
@@ -1126,7 +1182,7 @@ extension FunctionLowering {
             if failing {
                 step.run()
             }
-        } else if let borrowed = borrow as? LoadBorrowInst {
+        } else if let borrowed = borrowedHere(borrow) {
             _ = emit(EndBorrowInst(borrowed))
             releaseOuter(borrowed)
         } else {
@@ -1411,7 +1467,7 @@ extension FunctionLowering {
             let own = TypeSubstitution.forType(level)
             for member in level.originalDefinition.members {
                 guard let f = member as? FunctionSymbol, let named = f.explicitProtocol as? NamedTypeSymbol, named.originalDefinition === protocolType, f.name == requirement.name,
-                    f.isStatic == requirement.isStatic, f.parameters.count == requirement.parameters.count, SilGen.sameLabels(f, requirement), sight.counts(f), rule.allows(f),
+                    (f.isStatic == requirement.isStatic || requirement.functionKind == .Operator), f.parameters.count == requirement.parameters.count, SilGen.sameLabels(f, requirement), sight.counts(f), rule.allows(f),
                     (0..<asked.count).allSatisfy({ own.apply(named.typeArguments[$0]).equals(asked[$0]) }), !SilGen.implementsOverload(f, requirement, protocolType) else {
                     continue
                 }
@@ -1427,7 +1483,7 @@ extension FunctionLowering {
         for level in levels {
             let own = TypeSubstitution.forType(level)
             for member in level.originalDefinition.members {
-                guard let f = member as? FunctionSymbol, f.explicitProtocol == none, f.name == requirement.name, f.isStatic == requirement.isStatic, f.typeParameters.isEmpty,
+                guard let f = member as? FunctionSymbol, f.explicitProtocol == none, f.name == requirement.name, (f.isStatic == requirement.isStatic || requirement.functionKind == .Operator), f.typeParameters.isEmpty,
                     f.parameters.count == given.count, SilGen.sameLabels(f, requirement), sight.counts(f), rule.allows(f) else {
                     continue
                 }
@@ -1633,27 +1689,49 @@ extension FunctionLowering {
         return made
     }
 
-    /// A closure made for a call, or given back by another call, that the
-    /// call calls or is given, where what the call gives back holds a
-    /// reference: that may refer into what the closure's context holds
-    /// (#1155, #1156), so the closure is moved into a slot of its own, which
-    /// keeps it as long as a variable would, not let go as the call returns,
-    /// and is lent from there. Root inference holds the reference to that
-    /// slot. Anything else, a closure a variable holds above all, as it is.
+    /// A closure no variable here holds, that the call calls or is given,
+    /// in a struct, an optional or an array too, where what the call gives
+    /// back holds a reference: that may refer into what the closure's context
+    /// holds (#1155, #1156, #1945), so the closure is moved into a slot of its
+    /// own, which keeps it as long as a variable would, not let go as the call
+    /// returns, and is lent from there. Root inference holds the reference to
+    /// that slot. One a variable holds is kept by it, and used as it is.
     fn keptForResult(_ expression: BoundExpression, _ value: SilValue, _ result: SilType) -> SilValue {
-        var made = expression
-        while let conversion = made as? BoundConversion {
-            made = conversion.operand
-        }
-
-        guard made is BoundClosure || made is BoundCall || made is BoundIndirectCall, let thick = value.type as? ThickFunctionType, isOwned(value),
-            RootChecker.holdsReference(result, closures: false) else {
+        guard RootChecker.holdsReference(result, closures: false), isOwned(value), !value.type.isTrivial, RootChecker.holdsReference(value.type),
+            !FunctionLowering.isInVariable(expression) else {
             return value
         }
 
-        let keeper = newSlot(thick, none)
+        let keeper = newSlot(value.type, none)
         store(unhold(value), keeper)
         return hold(emit(LoadBorrowInst(keeper)))
+    }
+
+    /// Whether what is read is a variable's, a parameter's or 'self', or a
+    /// stored part of one: not made here, nor in an object or a global, which
+    /// may be given another while it is used.
+    static fn isInVariable(_ expression: BoundExpression) -> Bool {
+        if let conversion = expression as? BoundConversion {
+            return FunctionLowering.isInVariable(conversion.operand)
+        }
+
+        if let element = expression as? BoundTupleElementAccess {
+            return FunctionLowering.isInVariable(element.receiver)
+        }
+
+        if let access = expression as? BoundFieldAccess {
+            guard let receiver = access.receiver, !access.field.isComputed, !access.field.isStatic else {
+                return false
+            }
+
+            return !ClassBound.isObject(receiver.type) && FunctionLowering.isInVariable(receiver)
+        }
+
+        if let element = expression as? BoundIndexAccess {
+            return element.subscriptFunction == none && element.receiver.type is ArrayTypeSymbol && FunctionLowering.isInVariable(element.receiver)
+        }
+
+        return expression is BoundLocalAccess || expression is BoundParameterAccess || expression is BoundSelfAccess || expression is BoundSuperAccess
     }
 
     /// Of these argument indices, the closures: what a call's
@@ -1681,6 +1759,19 @@ extension FunctionLowering {
     /// borrowed for the call.
     fn indirectCall(_ call: BoundIndirectCall) -> SilValue? {
         locate(call.syntax)
+        guard let declared = sub(call.callee.type) as? FunctionTypeSymbol, (0..<call.arguments.count).contains(where: { declared.isInOut($0) }) else {
+            return indirectCallHere(call)
+        }
+
+        var heldNodes: BoundExpression[] = []
+        if !evaluateBeforeLending(call, declared, &heldNodes) {
+            return endEvaluated(heldNodes, none)
+        }
+
+        return heldNodes.isEmpty ? indirectCallHere(call) : endEvaluated(heldNodes, indirectCallHere(call))
+    }
+
+    fn indirectCallHere(_ call: BoundIndirectCall) -> SilValue? {
         guard var callee = borrow(call.callee), let thick = callee.type as? ThickFunctionType else {
             return missing(call, "this call through a value")
         }

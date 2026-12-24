@@ -847,7 +847,7 @@ final class AsyncLowerer {
                 } else if let made = inFrame as? BuiltinInst, made.name == "inline_new_stack" {
                     made.rename("inline_new")
                 } else if let text = inFrame as? BuiltinInst, text.name.hasPrefix(SilBuiltins.textInFramePrefix) {
-                    text.rename("string_from_" + text.operands[0].type.description)
+                    text.rename(SilBuiltins.textPrefix + text.operands[0].type.description)
                 }
             }
         }
@@ -1525,7 +1525,7 @@ final class AsyncLowerer {
             var shares: BuiltinInst[] = []
             let next = (instruction as? TryApplyInst)?.normal.instructions ?? after.instructions
             for following in next {
-                guard let share = following as? BuiltinInst, share.name == "share_into_at" || share.name == "share_global_at" else {
+                guard let share = following as? BuiltinInst, share.name == "share_into_at" || share.name == "share_global_at" || share.name == "share_at" else {
                     break
                 }
 

@@ -3,16 +3,70 @@
 
 // ---- Classes ---------------------------------------------------------------
 
-// 'x is Dog': whether the metadata is the class's, or a subclass's. A class's
-// metadata keeps its superclass's where an array's keeps its element copier.
-bool sable_class_is(const SableMetadata *type, const SableMetadata *target) {
+// Whether two records of one name and kind describe values laid out alike: a
+// module that two images do not share may be two versions of itself (a plugin
+// built again, a struct an entry of a session writes once more), whose types
+// of one name are not one type.
+static bool laid_out_alike(const SableTypeMetadata *a, const SableTypeMetadata *b) {
+    if (a->size != b->size || a->alignment != b->alignment || a->argument_count != b->argument_count
+        || ((a->flags ^ b->flags) & (SABLE_TYPE_TRIVIAL | SABLE_TYPE_NONCOPYABLE | SABLE_TYPE_HAS_DEINIT)) != 0) {
+        return false;
+    }
+
+    // An image whose code reads no fields may have left them out.
+    if ((a->flags & b->flags & SABLE_TYPE_FIELDS) == 0) {
+        return true;
+    }
+
+    if (a->field_count != b->field_count) {
+        return false;
+    }
+
+    for (int64_t i = 0; i < a->field_count; i++) {
+        const SableField *x = &type_fields(a)[i], *y = &type_fields(b)[i];
+        if (x->offset != y->offset || x->kind != y->kind
+            || (field_type_name(x) != NULL && field_type_name(y) != NULL && strcmp(field_type_name(x), field_type_name(y)) != 0)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// Whether a class's metadata, or a superclass's, is another image's record of
+// the target: a class of its name. A value type is one by the class of the
+// box that holds it, whose record's argument is the value's own type.
+SABLE_SLOW static bool class_is_named(const SableMetadata *type, const SableMetadata *target) {
     for (; type != NULL; type = (const SableMetadata *)(const void *)type->copy_element) {
-        if (type == target) {
+        const SableTypeMetadata *a = type->type, *b = target->type;
+        if (type->size != target->size || type->name == NULL || target->name == NULL || strcmp(type->name, target->name) != 0 || a == NULL || b == NULL
+            || !laid_out_alike(a, b)) {
+            continue;
+        }
+
+        const SableTypeMetadata *held = a->argument_count == 1 ? type_argument(a, 0) : NULL;
+        const SableTypeMetadata *wanted = b->argument_count == 1 ? type_argument(b, 0) : NULL;
+        if (held == wanted || (held != NULL && wanted != NULL && held->kind == wanted->kind && laid_out_alike(held, wanted))) {
             return true;
         }
     }
 
     return false;
+}
+
+// 'x is Dog': whether the metadata is the class's, or a subclass's. A class's
+// metadata keeps its superclass's where an array's keeps its element copier.
+// Within an image the address is the class; a program of one image asks no
+// more. The compiler compares in place, with no call, where the class has no
+// subclass and the program can have no other image.
+bool sable_class_is(const SableMetadata *type, const SableMetadata *target) {
+    for (const SableMetadata *at = type; at != NULL; at = (const SableMetadata *)(const void *)at->copy_element) {
+        if (at == target) {
+            return true;
+        }
+    }
+
+    return __builtin_expect(__atomic_load_n(&several_images, __ATOMIC_RELAXED), 0) && class_is_named(type, target);
 }
 
 // ---- Regions -------------------------------------------------------------
@@ -163,7 +217,7 @@ void *sable_region_create(void) {
     SableRegion *region = sable_alloc(&region_metadata, (int64_t)sizeof(SableRegion));
     int checking = __atomic_load_n(&region_checking, __ATOMIC_RELAXED);
     if (checking < 0) {
-        checking = getenv("SABLE_CHECK_REGIONS") != NULL;
+        checking = check_asked("SABLE_CHECK_REGIONS");
         __atomic_store_n(&region_checking, checking, __ATOMIC_RELAXED);
     }
 
@@ -294,17 +348,121 @@ void sable_region_pop(void *pointer) {
 
 // ---- Unowned references --------------------------------------------------
 
+// An object's flags have room for a million unowned references, near enough,
+// and a tree whose every node names its root has more (#1810). Where half of
+// that room is taken, UNOWNED_MOVED of the count is moved to a record in a
+// list, under a lock, and SABLE_UNOWNED_SPILLED says that there is one; where
+// little of what the flags have is left, as much is moved back. The flags
+// themselves are thus never near their end or zero while there is a record,
+// however many threads are between reading them and counting, and an object
+// of few references asks for neither the list nor the lock.
+enum { UNOWNED_MOVED = 1 << 18, UNOWNED_FEW = 1 << 17 };
+
+typedef struct UnownedSpill {
+    struct UnownedSpill *next;
+    SableObject *object;
+    uint64_t count; // of UNOWNED_MOVED each
+} UnownedSpill;
+
+static UnownedSpill *unowned_spills;
+static _Alignas(128) SpinLock unowned_spills_lock;
+
+// How much of the unowned count the flags have.
+static inline uint32_t unowned_here(uint32_t flags) {
+    return (flags & ~SABLE_UNOWNED_SPILLED) >> SABLE_UNOWNED_SHIFT;
+}
+
+static UnownedSpill **unowned_spill_of(const SableObject *object) {
+    UnownedSpill **at = &unowned_spills;
+    while (*at != NULL && (*at)->object != object) {
+        at = &(*at)->next;
+    }
+
+    return at;
+}
+
+// Before one more is counted: room made for it in the flags.
+SABLE_SLOW static void unowned_spill(SableObject *object) {
+    spin_lock(&unowned_spills_lock);
+    uint32_t flags = object_flags(object);
+    if (flags & SABLE_UNOWNED_MANY) {
+        UnownedSpill **at = unowned_spill_of(object);
+        if (*at == NULL) {
+            UnownedSpill *made = malloc(sizeof *made);
+            if (made == NULL) {
+                spin_unlock(&unowned_spills_lock);
+                no_memory();
+            }
+
+            *made = (UnownedSpill){ .object = object };
+            *at = made;
+        }
+
+        (*at)->count++;
+        while (!__atomic_compare_exchange_n(&object->flags, &flags, (flags - UNOWNED_MOVED * SABLE_UNOWNED_ONE) | SABLE_UNOWNED_SPILLED, true,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        }
+    }
+
+    spin_unlock(&unowned_spills_lock);
+}
+
+// Before one is let go of: some of those in the record moved back, where the
+// flags have few. The caller's own reference is among them all, so the object
+// is there.
+SABLE_SLOW static void unowned_unspill(SableObject *object) {
+    spin_lock(&unowned_spills_lock);
+    uint32_t flags = object_flags(object);
+    if ((flags & SABLE_UNOWNED_SPILLED) && unowned_here(flags) < UNOWNED_FEW) {
+        UnownedSpill **at = unowned_spill_of(object), *spill = *at;
+        uint32_t left = SABLE_UNOWNED_SPILLED;
+        if (--spill->count == 0) {
+            left = 0;
+            *at = spill->next;
+            free(spill);
+        }
+
+        while (!__atomic_compare_exchange_n(&object->flags, &flags, ((flags & ~SABLE_UNOWNED_SPILLED) + UNOWNED_MOVED * SABLE_UNOWNED_ONE) | left, true,
+                                            __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        }
+    }
+
+    spin_unlock(&unowned_spills_lock);
+}
+
 void sable_unowned_retain(void *pointer) {
     SableObject *object = pointer;
-    if (object != NULL && !(object_flags(object) & SABLE_IMMORTAL)) {
-        __atomic_fetch_add(&object->flags, SABLE_UNOWNED_ONE, __ATOMIC_RELAXED);
+    if (object == NULL) {
+        return;
     }
+
+    uint32_t flags = object_flags(object);
+    if (__builtin_expect(flags & (SABLE_IMMORTAL | SABLE_UNOWNED_MANY), 0)) {
+        if (flags & SABLE_IMMORTAL) {
+            return;
+        }
+
+        unowned_spill(object);
+    }
+
+    __atomic_fetch_add(&object->flags, SABLE_UNOWNED_ONE, __ATOMIC_RELAXED);
 }
 
 void sable_unowned_release(void *pointer) {
     SableObject *object = pointer;
-    if (object == NULL || (object_flags(object) & SABLE_IMMORTAL)) {
+    if (object == NULL) {
         return;
+    }
+
+    uint32_t before = object_flags(object);
+    if (__builtin_expect(before & (SABLE_IMMORTAL | SABLE_UNOWNED_SPILLED), 0)) {
+        if (before & SABLE_IMMORTAL) {
+            return;
+        }
+
+        if (unowned_here(before) < UNOWNED_FEW) {
+            unowned_unspill(object);
+        }
     }
 
     uint32_t flags = __atomic_sub_fetch(&object->flags, SABLE_UNOWNED_ONE, __ATOMIC_ACQ_REL);
