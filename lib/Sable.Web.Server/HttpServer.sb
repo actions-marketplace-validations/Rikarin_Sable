@@ -16,7 +16,9 @@ import Sable.Time
 // clock closes connections whose time is up, and keeps the Date field
 // every response is given. Shutting down stops accepting, asks each
 // connection to end once its requests are answered (HTTP/2's GOAWAY), and
-// closes what is left when the limits' shutdownTimeout has passed.
+// closes what is left when the limits' shutdownTimeout has passed. One whose
+// client may still be sending is closed once the client has read all it was
+// sent and closed its own side, or some seconds later (ServerTransport.linger).
 //
 // A protocol is a way of reading requests and writing their responses over
 // a connection; each hands its requests to `respond`. HTTP/3 is another,
@@ -35,6 +37,31 @@ protocol ServerConnection {
     /// for (ConnectionTimer): they are reset, or, where there are none or it
     /// is the connection's, it is closed.
     fn endSlow(_ streams: Int[])
+
+    /// Whether a request is answered while nothing reads what the client
+    /// sends, so that `watchClient` is to look whether it has gone.
+    var isUnwatched: Bool { get }
+
+    /// The client watched until the request is answered.
+    fn watchClient()
+
+    /// The tasks its handlers run in cancelled, where they are not the
+    /// connection's own: the server waits for them no more.
+    fn cancelRequests()
+
+    /// Waits until the client has been told that the connection, which was
+    /// closed, is: at once where closing it does not wait for that.
+    fn closeSent() async
+}
+
+extension ServerConnection {
+    var isUnwatched: Bool => false
+
+    fn watchClient() { }
+
+    fn cancelRequests() { }
+
+    fn closeSent() async { }
 }
 
 /// A connection still in its TLS handshake, or not yet told its protocol.
@@ -86,6 +113,9 @@ final class PendingQuic: ServerConnection {
 struct ConnectionEntry {
     var connection: any ServerConnection
     let timer: ConnectionTimer
+
+    /// The task that serves it, once there is one.
+    var task: Task<()>? = none
 }
 
 struct ServerState {
@@ -94,8 +124,9 @@ struct ServerState {
     var nextId: Int = 1
     var stopping: Bool = false
 
-    /// Told once the last connection has ended, while stopping.
-    var drained: Oneshot<Bool>? = none
+    /// Told once the last connection has ended, while stopping: one for each
+    /// shutdown under way.
+    var drained: Oneshot<Bool>[] = []
 
     /// The `Date` field, as it was at the last heartbeat.
     var date: String = ""
@@ -191,10 +222,10 @@ public final class HttpServer: HostedService {
     /// be listened on, and none is then; InvalidData for a `serverHeader`
     /// that no field's value may be. Listening twice does nothing.
     public async fn start(cancellation: CancellationToken) throws {
-        try bind()
+        try await bind()
     }
 
-    fn bind() throws(IoError) {
+    fn bind() async throws(IoError) {
         if state.withLock({ !$0.listeners.isEmpty }) {
             return
         }
@@ -208,7 +239,7 @@ public final class HttpServer: HostedService {
         var bound: BoundListener[] = []
         for endpoint in options.endpoints {
             do {
-                bound.append(try BoundListener.bind(endpoint))
+                bound.append(try await BoundListener.bind(endpoint))
             } catch {
                 for listener in bound {
                     listener.close()
@@ -229,7 +260,7 @@ public final class HttpServer: HostedService {
     /// Serves until the token is cancelled, then shuts down: listening if
     /// it was not.
     public async fn run(cancellation: CancellationToken) throws {
-        try bind()
+        try await bind()
         let server = self
         let listeners = unsafe {
             state.withLock { $0.listeners }
@@ -257,12 +288,14 @@ public final class HttpServer: HostedService {
 
     /// Closes whatever a shutdown left: nothing, when `run` ended.
     public async fn stop(cancellation: CancellationToken) throws {
-        abort()
+        await abort()
     }
 
     /// Stops listening and waits for the connections to end, each once its
-    /// requests are answered, as long as the shutdown timeout lets them;
-    /// those left then are closed.
+    /// requests are answered, as long as the shutdown timeout lets them.
+    /// Those left then are closed, and the tasks of their handlers cancelled:
+    /// a handler has a second more to end, and one that goes on after that is
+    /// waited for no longer. Each of several calls waits so.
     public fn shutdown() async {
         let listeners = state.withLock { all in
             all.stopping = true
@@ -282,7 +315,7 @@ public final class HttpServer: HostedService {
             }
 
             if !each.isEmpty {
-                all.drained = waiter
+                all.drained.append(waiter)
             }
 
             // To be told to end, which any task may do.
@@ -301,16 +334,21 @@ public final class HttpServer: HostedService {
                 timer = Task.detached {
                     do {
                         try await server.sleep(timeout)
+                        await server.abort()
+                        try await server.sleep(HttpServer.cancelledTime)
                     } catch {
                         return
                     }
 
-                    server.abort()
+                    waiter.send(false)
                 }
             }
 
-            _ = await waiter.receive()
+            let isDone = await waiter.receive()
             timer!.cancel()
+            if isDone == false {
+                options.logger?.warning("a request's handler goes on after the server has stopped", [field("connections", "\(connectionCount)")])
+            }
         }
 
         for listener in listeners {
@@ -329,25 +367,41 @@ public final class HttpServer: HostedService {
         }
     }
 
-    /// Every connection closed at once.
-    fn abort() {
+    /// How long a handler whose task was cancelled has to end, once the
+    /// shutdown's time is up.
+    static var cancelledTime: Duration => .seconds(1)
+
+    /// Every connection closed at once, and its handlers' tasks cancelled.
+    fn abort() async {
         let live = state.withLock { all in
-            var each: (any ServerConnection)[] = []
+            var each: ConnectionEntry[] = []
             for (_, entry) in all.connections {
-                each.append(entry.connection)
+                each.append(entry)
             }
 
             // To be told to end, which any task may do.
             return unsafe { each }
         }
 
-        for connection in live {
-            connection.close()
+        for entry in live {
+            entry.connection.close()
+            entry.connection.cancelRequests()
+            entry.task?.cancel()
+        }
+
+        // The listener whose socket they share may be closed next.
+        for entry in live {
+            await entry.connection.closeSent()
         }
     }
 
     /// Connections accepted from the listener and served, until it closes.
     fn accept(from listener: BoundListener) async {
+        // How long the server waits before it tries again after one that
+        // failed: longer each time of a row of them, as what is wrong may
+        // stay so, and asking at once and for ever would take a processor.
+        // A row is one thing to say.
+        var pause: Duration = .zero
         while true {
             var accepted: (RawStream, SocketAddress?, SocketAddress?)? = none
             do {
@@ -361,9 +415,23 @@ public final class HttpServer: HostedService {
                     return
                 }
 
+                if pause == .zero {
+                    pause = .milliseconds(5)
+                    options.logger?.warning("a connection could not be accepted", [field("endpoint", "\(listener.address)"), field("error", error.description())])
+                } else {
+                    pause = pause < .milliseconds(500) ? pause * 2 : .seconds(1)
+                }
+
+                do {
+                    try await sleep(pause)
+                } catch {
+                    return
+                }
+
                 continue
             }
 
+            pause = .zero
             let (raw, remote, local) = accepted!
             let server = self
             let timer = ConnectionTimer(now: { server.now() })
@@ -375,10 +443,10 @@ public final class HttpServer: HostedService {
             let endpoint = listener.endpoint
             let altSvc = listener.altSvc
             unsafe {
-                _ = Task.detached {
+                keep(id, Task.detached {
                     await server.serve(raw, id, endpoint, altSvc, timer, ConnectionInfo(id: id, remoteAddress: remote, localAddress: local))
                     server.ended(id)
-                }
+                })
             }
         }
     }
@@ -391,6 +459,10 @@ public final class HttpServer: HostedService {
             do {
                 accepted = try await listener.accept()
             } catch {
+                if !isStopping && !Task.isCancelled {
+                    options.logger?.warning("HTTP/3 connections are no longer accepted", [field("endpoint", "\(endpoint.address)"), field("error", error.description())])
+                }
+
                 return
             }
 
@@ -412,7 +484,7 @@ public final class HttpServer: HostedService {
             info.applicationProtocol = quic.applicationProtocol
             info.clientCertificates = quic.peerCertificates
             unsafe {
-                _ = Task.detached {
+                keep(id, Task.detached {
                     let served = Http3ServerConnection(server, quic, timer, info)
                     if server.register(id, served) {
                         await served.run()
@@ -421,8 +493,15 @@ public final class HttpServer: HostedService {
                     }
 
                     server.ended(id)
-                }
+                })
             }
+        }
+    }
+
+    /// The task that serves the connection kept with it, unless it has ended.
+    fn keep(_ id: Int, _ task: Task<()>) {
+        state.withLock { all in
+            _ = all.connections.modify(id) { $0.task = task }
         }
     }
 
@@ -449,22 +528,22 @@ public final class HttpServer: HostedService {
         }
     }
 
-    /// The connection forgotten; the last one while stopping tells the
-    /// shutdown.
+    /// The connection forgotten; the last one while stopping tells every
+    /// shutdown under way.
     fn ended(_ id: Int) {
-        let waiter = state.withLock { (all: inout ServerState) in
+        let waiters = state.withLock { (all: inout ServerState) -> Oneshot<Bool>[] in
             all.connections[id] = none
-            if all.connections.isEmpty {
-                let told = all.drained
-                all.drained = none
-                return told
+            if !all.connections.isEmpty {
+                return []
             }
 
-            return none
+            let told = all.drained
+            all.drained = []
+            return told
         }
 
-        if let told = waiter {
-            told.send(true)
+        for waiter in waiters {
+            waiter.send(true)
         }
     }
 
@@ -499,6 +578,11 @@ public final class HttpServer: HostedService {
             do {
                 tls = try await .accept(raw, options: tlsOptions)
             } catch {
+                if let logger = options.logger, logger.isEnabled(.Debug) {
+                    let client = info.remoteAddress.map { "\($0)" } ?? "-"
+                    logger.debug("a TLS handshake failed", [field("client", client), field("error", error.description())])
+                }
+
                 raw.close()
                 return
             }
@@ -568,7 +652,8 @@ public final class HttpServer: HostedService {
     }
 
     /// The heartbeat: each second, connections whose time is up closed,
-    /// streams whose client is too slow reset, and the Date field kept.
+    /// streams whose client is too slow reset, clients watched for whose
+    /// requests take long, and the Date field kept.
     fn heartbeat() async {
         let limits = options.limits
         while true {
@@ -580,23 +665,32 @@ public final class HttpServer: HostedService {
 
             let date = HttpDate.format(.now())
             let at = now()
-            let (expired, slow) = state.withLock { all in
+            let (expired, slow, unwatched) = state.withLock { all in
                 all.date = date
                 var expired: (any ServerConnection)[] = []
                 var slow: (any ServerConnection, Int[])[] = []
+                var unwatched: (any ServerConnection)[] = []
                 for (_, entry) in all.connections {
                     match entry.timer.delay(at: at, limits) {
-                        case .None                 => { }
+                        case .None => {
+                            if entry.connection.isUnwatched {
+                                unwatched.append(entry.connection)
+                            }
+                        }
                         case .Connection           => { expired.append(entry.connection) }
                         case .Streams(let streams) => { slow.append((entry.connection, streams)) }
                     }
                 }
 
-                return unsafe { (expired, slow) }
+                return unsafe { (expired, slow, unwatched) }
             }
 
             for connection in expired {
                 connection.close()
+            }
+
+            for connection in unwatched {
+                connection.watchClient()
             }
 
             for (connection, streams) in slow {
@@ -657,7 +751,8 @@ public final class HttpServer: HostedService {
     /// answered 500, or 413 if it read the body past its limit, the
     /// server's or its own, and one
     /// whose response has a header field that cannot be sent — a CR or LF
-    /// in it would split the response (RFC 9110 §5.5) — 500. Every
+    /// in it would split the response (RFC 9110 §5.5) — 500; a 500's reason
+    /// goes to the options' `logger` and the span, not to the client. Every
     /// protocol answers its requests by this. Where spans or metrics are
     /// recorded, it is a server span, the child of the context the request
     /// carries, and it is measured (`Instrumentation`).
@@ -674,14 +769,24 @@ public final class HttpServer: HostedService {
         // As the other 'answer' does, with no frame of its own.
         record.enter()
         let response = await answer(request)
-        record.leave(request, response)
+        leave(record, request, response)
         return response
+    }
+
+    /// The record of the request ended, its trace kept where there is a log
+    /// to say in that its response's body failed, which is read after.
+    fn leave(_ record: HttpServerRecord, _ request: HttpServerRequest, _ response: HttpResponse) {
+        record.leave(request, response)
+        let body = response.body
+        if record.isCurrent && options.logger != none && !(body.isReplayable && body.fileRegion == none) {
+            request.bodyState.trace = RequestTrace(record.span.context)
+        }
     }
 
     fn answer(_ request: HttpServerRequest, recordedBy record: HttpServerRecord) async -> HttpResponse {
         record.enter()
         let response = await answer(request)
-        record.leave(request, response)
+        leave(record, request, response)
         return response
     }
 
@@ -693,6 +798,7 @@ public final class HttpServer: HostedService {
             }
 
             response.body.close()
+            HttpServer.noteUnsendable(response, request, options.logger)
             return HttpServer.errorResponse(.internalServerError)
         } catch {
             if request.isBodyTooLarge {
@@ -703,8 +809,58 @@ public final class HttpServer: HostedService {
                 return HttpServer.errorResponse(.badRequest)
             }
 
+            HttpServer.note(error, of: request, options.logger)
             return HttpServer.errorResponse(.internalServerError)
         }
+    }
+
+    /// What the handling of a request threw, told to the operator: an `Error`
+    /// of the log, and the current span's "exception" and `error.type`, the
+    /// error's type. Where the client had gone it is no fault, and only a
+    /// `Debug` of the log.
+    package static fn note(_ error: any Error, of request: HttpServerRequest, _ logger: Logger?) {
+        let isGone = request.aborted.isCancellationRequested
+        let span = Tracing.currentSpan
+        if span.isRecording && !isGone {
+            span.recordError(error)
+            span.setAttribute(KeyValue("error.type", type(of: error).name))
+        }
+
+        logger?.log(isGone ? .Debug : .Error, "a request failed", [field("method", request.method.name), field("path", request.path), field("error", error.description())])
+    }
+
+    /// The response to the request was cut off for a fault of its body's,
+    /// which a read of it threw, or which ended short or was closed: an
+    /// `Error` of the log, in the request's trace, as its head had gone and
+    /// nothing else can say why. A `Debug` where it is the client's doing: it
+    /// has gone, or the body was the request's, sent back.
+    fn noteCutOff(_ error: IoError, _ body: HttpBody, of request: HttpServerRequest) {
+        guard let logger = options.logger, !body.logsItsFailure else {
+            return
+        }
+
+        let isClients = request.aborted.isCancellationRequested || request.bodyState.broken || request.isBodyTooLarge
+        let level: Level = isClients ? .Debug : .Error
+        let fields = [field("method", request.method.name), field("path", request.path), field("error", error.description())]
+        guard let trace = request.bodyState.trace else {
+            logger.log(level, "a response was cut off", fields)
+            return
+        }
+
+        Tracing.withContext(trace.context) { logger.log(level, "a response was cut off", fields) }
+    }
+
+    /// The response the request's handler gave has a field that cannot be
+    /// sent, which is named, and not what it holds.
+    static fn noteUnsendable(_ response: HttpResponse, _ request: HttpServerRequest, _ logger: Logger?) {
+        var why = "the body's content type has a control character"
+        do {
+            try response.headers.validate()
+        } catch {
+            why = error.description()
+        }
+
+        logger?.error("a response cannot be sent", [field("method", request.method.name), field("path", request.path), field("error", why)])
     }
 
     /// Whether the response's fields, and its body's type, are ones a

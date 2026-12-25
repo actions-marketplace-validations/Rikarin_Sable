@@ -151,6 +151,18 @@ public struct ActionContext {
     /// JSON alone, made once.
     static let json: ResponseFormat[] = [.Json]
 
+    /// The action's parameters are read from here to `endBinding`: what is
+    /// thrown meanwhile is the request's fault, which its endpoint answers
+    /// (400, 415), where an error of the action's goes on to the middleware.
+    public fn beginBinding() {
+        context.isBinding = true
+    }
+
+    /// The parameters are read, and the action is run.
+    public fn endBinding() {
+        context.isBinding = false
+    }
+
     /// The route's value of the name, as the type: none if it has none.
     public fn route<T: Parsable>(_ name: String, as type: T.Type) throws(BindingError) -> T? {
         if context.route(name) == none {
@@ -197,6 +209,20 @@ public struct ActionContext {
     /// The service of the type, from the request's scope.
     public fn service<T>(_ type: T.Type) throws(BindingError) -> T {
         return try context.service(type)
+    }
+
+    /// The service of the type, from the request's scope; none where nothing
+    /// provides it.
+    public fn findService<T>(_ type: T.Type) throws(BindingError) -> T? {
+        do {
+            return try context.service(type)
+        } catch {
+            if case .NoService(_) = error {
+                return none
+            }
+
+            throw error
+        }
     }
 
     /// The body, read in the format its `Content-Type` says: 415 if it is

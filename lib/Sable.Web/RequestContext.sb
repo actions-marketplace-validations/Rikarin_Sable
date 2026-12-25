@@ -2,6 +2,7 @@ module Sable.Web
 
 import Sable.Concurrency
 import Sable.DependencyInjection
+import Sable.Diagnostics
 import Sable.Net
 import Sable.Net.Http
 import Sable.Serialize
@@ -58,16 +59,28 @@ public final class RequestContext {
     /// The request's scope of services; none for an application of none.
     public let services: ServiceScope?
 
-    /// Fields added to whatever response the request gets.
+    /// Fields added to whatever response the request gets. Of one made from
+    /// an error, those set before that say how the content it takes the
+    /// place of is kept or what it is (`Cache-Control`, `Expires`, `ETag`,
+    /// `Last-Modified`, `Content-Type`…) are taken out; every other stays: a
+    /// `Set-Cookie`, a request's id, CORS's.
     public var responseHeaders: HttpHeaders = HttpHeaders()
 
     var items: Dictionary<String, any Any> = Dictionary()
     var queryCache: QueryItem[]? = none
-    var formCache: FormData? = none
+    var formCache: ReadForm? = none
 
     /// The formats its controller's action writes in, where they are not
     /// JSON alone (`ActionContext.formats(of:)`).
     var responseFormats: ResponseFormat[]? = none
+
+    /// Whether its endpoint is reading the handler's parameters: what is
+    /// thrown meanwhile is no error of the handler's.
+    var isBinding = false
+
+    /// Whether a middleware outside answers what is thrown with an error of
+    /// its own, whatever it is.
+    var answersErrors = false
 
     /// Cancelled when the client gives up on the request, or when a
     /// middleware's limit on it (`RequestTimeoutMiddleware`) runs out.
@@ -198,17 +211,65 @@ public final class RequestContext {
         responseHeaders.add("Set-Cookie", cookie.expired(secure: request.scheme == "https"))
     }
 
-    /// The service of the type from the request's scope: `Missing` if the
-    /// application has no services or not this one.
+    /// The fields that are a content's: how it may be kept, for how long,
+    /// what tells it from another, what it is written in.
+    static let contentFields: String[] = [
+        "Cache-Control", "CDN-Cache-Control", "Surrogate-Control", "Pragma", "Expires", "Age", "ETag", "Last-Modified", "Accept-Ranges", "Content-Type",
+        "Content-Length", "Content-Encoding", "Content-Language", "Content-Location", "Content-Range", "Content-Disposition",
+    ]
+
+    /// The content the fields were set for is not sent, but an error's: they
+    /// are taken out, before the error's answer is made, which may set its
+    /// own.
+    fn dropContentFields() {
+        for name in RequestContext.contentFields {
+            responseHeaders.remove(name)
+        }
+    }
+
+    /// The answer to an error, which is not to be kept unless it says so
+    /// itself.
+    fn unkept(_ response: HttpResponse) -> HttpResponse {
+        if response.headers.contains("Cache-Control") || responseHeaders.contains("Cache-Control") {
+            return response
+        }
+
+        var answer = response
+        answer.headers.add("Cache-Control", "no-store")
+        return answer
+    }
+
+    /// The status the client is sent for an error thrown past the
+    /// middleware that asks, as a log is to say it.
+    package fn status(answering error: any Error) -> HttpStatus {
+        return answersErrors ? .internalServerError : HttpStatus(code: AppCore.problem(error, self).status ?? 500)
+    }
+
+    /// The application's logger of the category, of its services'
+    /// `LoggerFactory`; one that writes to standard error where it has
+    /// none.
+    package fn logger(_ category: String) -> Logger {
+        return ((try? service(LoggerFactory.self)) ?? LoggerFactory()).logger(category)
+    }
+
+    /// The service of the type from the request's scope: `NoService` if the
+    /// application has no services or not this one, `ServiceFailed` if it
+    /// could not be made. Either is the application's fault, and answered
+    /// 500.
     public fn service<T>(_ type: T.Type, key: (any Hashable & Sendable)? = none) throws(BindingError) -> T {
         guard let scope = services else {
-            throw .Missing("services")
+            throw .NoService("the application has no services")
         }
 
         do {
             return try scope.resolve(type, key: key)
         } catch {
-            throw .Missing("service: \(error.description())")
+            // One that needs another there is none of is there itself.
+            if case .NotRegistered(_, let path) = error, path.isEmpty {
+                throw .NoService(error.description())
+            }
+
+            throw .ServiceFailed(error.description())
         }
     }
 
@@ -238,15 +299,32 @@ public final class RequestContext {
     }
 
     /// The body's form: its fields, and its files if it is multipart, read
-    /// whole within the options' limits.
-    public fn form(_ options: FormOptions = FormOptions()) async throws(BindingError) -> FormData {
+    /// whole within the options' limits, or `FormOptions`' own where none
+    /// are given. It is read once: a form that was read before, by
+    /// `AntiforgeryMiddleware` or another, is held to the options given now,
+    /// and one past them throws as if it were read now; with none given it
+    /// is what was read, within the limits it was read by.
+    ///
+    /// ```sable
+    /// let form = HttpHeaders([HttpField("Content-Type", "application/x-www-form-urlencoded")])
+    /// let context = RequestContext(HttpServerRequest(.post, "/", headers: form, body: HttpBody(text: "a=1&b=2")))
+    /// assert(try! await context.form().fields.count == 2)
+    /// var one = FormOptions()
+    /// one.maxFields = 1
+    /// assert((try? await context.form(one)) == none)
+    /// ```
+    public fn form(_ options: FormOptions? = none) async throws(BindingError) -> FormData {
         if let read = formCache {
-            return read
+            if let given = options {
+                try read.check(request, given)
+            }
+
+            return read.form
         }
 
-        let read = try await FormData.read(request, options)
+        let read = try await FormData.read(request, options ?? FormOptions())
         formCache = read
-        return read
+        return read.form
     }
 
     /// What middleware left under the key, as the type.
@@ -279,10 +357,11 @@ public final class RequestContext {
 }
 
 /// Why a request could not be bound to its handler's parameters: answered
-/// 400 (415 for a body of another type) with a problem's details.
+/// 400 (415 for a body of another type) with a problem's details, or, where
+/// it is the application that has not what the handler needs, 500 with none.
 @derive(Equatable, Debug)
 public union BindingError: Error {
-    /// What the handler needs is not there.
+    /// What the handler needs of the request is not there.
     Missing(String)
 
     /// What is there is not of the type: what, and the text.
@@ -294,18 +373,31 @@ public union BindingError: Error {
     /// The body could not be read.
     Body(String)
 
+    /// Nothing provides the service the handler needs: why.
+    NoService(String)
+
+    /// The service the handler needs could not be made, or not be given any
+    /// more: why.
+    ServiceFailed(String)
+
     public fn description() -> String {
         return match self {
             case .Missing(let what)              => "the request has no \(what)"
             case .Invalid(let what, let text)    => "the \(what) is not valid: \(text)"
             case .UnsupportedMediaType(let type) => "a body of '\(type)' is not read here"
             case .Body(let why)                  => "the body could not be read: \(why)"
+            case .NoService(let why)             => why
+            case .ServiceFailed(let why)         => why
         }
     }
 
+    /// Whether it is the application's fault, not the request's.
+    var isOfService: Bool => status == .internalServerError
+
     /// The status a request that fails so is answered with.
     public var status: HttpStatus => match self {
-        case .UnsupportedMediaType(_) => .unsupportedMediaType
-        default                       => .badRequest
+        case .UnsupportedMediaType(_)         => .unsupportedMediaType
+        case .NoService(_), .ServiceFailed(_) => .internalServerError
+        default                               => .badRequest
     }
 }

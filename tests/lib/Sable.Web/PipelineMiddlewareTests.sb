@@ -8,6 +8,7 @@ module PipelineMiddlewareTests
 
 import Sable.Caching
 import Sable.Concurrency
+import Sable.DependencyInjection
 import Sable.Diagnostics
 import Sable.IO
 import Sable.Crypto.DataProtection
@@ -20,6 +21,7 @@ import Sable.Security
 import Sable.Testing
 import Sable.Text
 import Sable.Time
+import Sable.Validation
 import Sable.Web
 import Sable.Web.Server
 
@@ -286,7 +288,7 @@ fn theOutputCacheKeepsResponsesForTheirPolicy() async throws {
     expect(try await hit.body.text() == first && hit.headers["X-Cache"] == "HIT")
     expect(try await (await call(app, .get, "/products?page=2")).body.text() != first)
     expect(try await (await call(app, .get, "/products?page=1", [HttpField("Accept-Language", "cs")])).body.text() != first)
-    expect(try await (await app.handle(HttpServerRequest(.head, "/products?page=1"))).body.bytes().isEmpty)
+    expect((await call(app, .head, "/products?page=1")).headers["X-Cache"] == "HIT")
     expect(try await (await call(app, .get, "/products?page=1", [HttpField("Authorization", "Bearer x")])).body.text() != first)
     expect(cache.count == 3)
     cache.evict(tag: "products")
@@ -807,4 +809,613 @@ fn aBodyCodedTwiceInTwoLinesIsRefused() async {
     let coded = HttpBody(bytes: Gzip.compress("a request body".utf8Bytes()))
     let response = await call(decompressing(), .post, "/", [HttpField("Content-Encoding", "gzip"), HttpField("Content-Encoding", "br")], body: coded)
     expect(response.status == .unsupportedMediaType)
+}
+
+// One client has a /64 of IPv6 at least, and may send each request from
+// another address of it (#3797).
+@test(arguments: [
+    (64, ["2001:db8:1:2::1", "2001:db8:1:2:ffff::9", "2001:db8:1:2::1"], 1), (64, ["2001:db8:1:2::1", "2001:db8:1:3::1"], 2),
+    (56, ["2001:db8:1:200::1", "2001:db8:1:2ff::1", "2001:db8:1:300::1"], 2), (128, ["2001:db8:1:2::1", "2001:db8:1:2::2"], 2),
+    (0, ["2001:db8::1", "fe80::1", "192.0.2.1"], 2), (64, ["192.0.2.1", "192.0.2.2", "::ffff:192.0.2.1"], 2),
+])
+fn oneIpv6NetworkIsOneClient(_ prefix: Int, _ addresses: String[], _ clients: Int) throws {
+    let clock = TestClock()
+    let limiter = RateLimitPartition.byClientAddress(ipv6PrefixLength: prefix, clock: clock) { _ in
+        FixedWindowRateLimiter(permitLimit: 1, window: .minutes(1), clock: clock)
+    }
+
+    let usual = RateLimitPartition.byClientAddress(clock: clock) { _ in FixedWindowRateLimiter(permitLimit: 1, window: .minutes(1), clock: clock) }
+    var passed = 0
+    var passedUsually = 0
+    for text in addresses {
+        let connection = ConnectionInfo(id: 1, remoteAddress: SocketAddress(try IpAddress.parse(text), port: 5000))
+        let context = RequestContext(HttpServerRequest(.get, "/").replacing(connection: connection))
+        passed += limiter.tryAcquire(context).isAcquired ? 1 : 0
+        passedUsually += usual.tryAcquire(context).isAcquired ? 1 : 0
+    }
+
+    expect(passed == clients && limiter.partitionCount == clients)
+    if prefix == 64 {
+        expect(passedUsually == clients)
+    }
+}
+
+// Every value of a query is another response to keep (#3798).
+@test
+fn anOutputCacheTakesNoMoreThanItsMostBytes() async throws {
+    let cache = OutputCacheMiddleware(maximumSize: 100_000)
+    let app = WebApplication()
+    app.use(cache)
+    app.get("/big") {
+        var response = TypedResults.text("x".repeated(9000))
+        response.headers.add("X-Long", "y".repeated(900))
+        return response
+    }.cacheOutput()
+
+    app.get("/longer") { () in "x".repeated(100_001) }.cacheOutput()
+    app.get("/headed") {
+        var response = TypedResults.text("x")
+        response.headers.add("X-Long", "y".repeated(100_000))
+        return response
+    }.cacheOutput()
+
+    for i in 0..<100 {
+        _ = await call(app, .get, "/big?x=\(i)")
+        expect(cache.size <= 100_000)
+    }
+
+    // As many of the last as there is room for, each of some 9950 bytes.
+    expect(cache.count == 10 && cache.size > 99_000)
+    expect(await cached(app, "/big?x=99") && await cached(app, "/big?x=90"))
+    // What is longer than all of it is not kept, and nothing goes for it.
+    for target in ["/longer", "/headed"] {
+        let answer = await call(app, .get, target)
+        expect(answer.status == .ok && !(await cached(app, target)), target)
+    }
+
+    expect(cache.count == 10)
+}
+
+@test
+fn whatLeavesAnOutputCacheTakesNoBytesOfIt() async throws {
+    let clock = TestClock()
+    var policy = OutputCachePolicy(duration: .seconds(10))
+    policy.tags = ["all"]
+    let cache = OutputCacheMiddleware(policies: ["default": policy], maximumSize: 3000, clock: clock)
+    let app = WebApplication()
+    app.use(cache)
+    app.get("/") { () in "x".repeated(1000) }.cacheOutput()
+    _ = await call(app, .get, "/")
+    let one = cache.size
+    expect(one > 1000 && one < 1500)
+    await clock.advance(by: .seconds(11))
+    _ = await call(app, .get, "/")
+    expect(cache.size == one && cache.count == 1)
+    for i in 0..<9 {
+        _ = await call(app, .get, "/?\(i)")
+    }
+
+    expect(cache.count == 2 && cache.count(tag: "all") == 2)
+    cache.evict(tag: "all")
+    expect(cache.count == 0 && cache.size == 0)
+}
+
+/// Services whose logging is the sink's, from `Debug`.
+fn logging(_ sink: InMemoryLogSink) throws -> ServiceProvider {
+    var services = ServiceCollection()
+    services.addSingleton(LoggerFactory.self, value: LoggerFactory(sinks: [sink], filters: LogFilters(minimumLevel: .Debug)))
+    return try services.build()
+}
+
+enum Shop: Error {
+    NoStock
+}
+
+@test(arguments: ["none", "handler", "page"])
+fn whatARequestThrewIsLoggedAndNotSent(_ middleware: String) async throws {
+    let sink = InMemoryLogSink()
+    let app = WebApplication(services: try logging(sink))
+    if middleware == "handler" {
+        app.use(ExceptionHandlerMiddleware())
+    } else if middleware == "page" {
+        app.use(DeveloperExceptionPageMiddleware())
+    }
+
+    app.get("/fail") { () throws -> String in
+        throw Shop.NoStock
+    }
+
+    let exporter = InMemorySpanExporter()
+    let listening = Tracing.addListener(SimpleSpanProcessor(exporter))
+    let response = await Tracer("errors " + middleware).withSpan("request") { _ in
+        await app.handle(HttpServerRequest(.get, "/fail"))
+    }
+
+    listening.cancel()
+    expect(response.status == .internalServerError)
+    expect(try await response.body.text().contains("NoStock") == (middleware == "page"))
+    require(sink.records.count == 1)
+    let record = sink.records[0]
+    expect(record.name == "Sable.Web" && record.level == .Error && record.message == "a request failed")
+    expect(record.field("method") == "GET" && record.field("path") == "/fail" && record.field("error")!.contains("NoStock"))
+    // Other tests' spans may be listened to as well.
+    let spans = exporter.spans.filter { $0.tracer == "errors " + middleware }
+    require(spans.count == 1)
+    let span = spans[0]
+    expect(span.events.count == 1 && span.events[0].name == "exception")
+    expect(span.attributes.contains(where: { $0.key == "error.type" && $0.value == .Text("PipelineMiddlewareTests.Shop") }))
+}
+
+@test
+fn whatIsTheClientsFaultIsNoErrorOfTheLog() async throws {
+    let sink = InMemoryLogSink()
+    let app = WebApplication(services: try logging(sink))
+    app.get("/{n}") { (context: RequestContext) throws -> String in
+        throw BindingError.Invalid("n", "it is no number")
+    }
+
+    expect((await app.handle(HttpServerRequest(.get, "/x"))).status == .badRequest)
+    expect(sink.records.isEmpty)
+}
+
+@derive(Serializable, Validatable)
+struct Amount: Sendable {
+    @range(1...100)
+    var quantity: Int
+}
+
+@controller("amounts")
+final class AmountsController {
+    init() { }
+
+    @get("{id}")
+    fn get(id: String, @query("size") size: Int) -> String {
+        return "\(id) \(size)"
+    }
+
+    @post
+    fn create(@body amount: Amount) throws -> String {
+        if amount.quantity == 7 {
+            throw BindingError.Missing("a seven")
+        }
+
+        return "made"
+    }
+}
+
+// An application of the middleware that sees every error first, its log and
+// one service, which is not there.
+fn answering(_ middleware: String, _ log: Logger) throws -> WebApplication {
+    var services = ServiceCollection()
+    services.addSingleton(LoggerFactory.self, value: LoggerFactory(sinks: []))
+    let app = WebApplication(services: try services.build())
+    match middleware {
+        case "handler" => app.use(ExceptionHandlerMiddleware(log))
+        case "page"    => app.use(DeveloperExceptionPageMiddleware())
+        case "log"     => app.use(HttpLoggingMiddleware(log, clock: TestClock()))
+        default        => { }
+    }
+
+    app.get("/i/{id}") { (id: RouteValue<Int>) in "\(id.value)" }
+    app.post("/form") { (form: FormData) in "\(form.fields.count)" }
+    app.post("/json") { (body: JsonBody<Amount>) in "\(body.value.quantity)" }
+    app.post("/small") { (context: RequestContext) in "\((try await context.request.body.bytes(limit: 2)).count)" }
+    app.get("/service") { (text: Service<String>) in text.value }
+    app.get("/own") { () throws -> String in
+        throw BindingError.Missing("a thing of the handler's")
+    }
+
+    try app.mapControllers()
+    return app
+}
+
+@test(arguments: ["none", "handler", "page", "log"])
+fn aRequestThatIsNotValidIsAnsweredInsideTheMiddleware(_ middleware: String) async throws {
+    let log = Logger("http", sinks: [])
+    log.keepLines()
+    let app = try answering(middleware, log)
+    let json = HttpField("Content-Type", "application/json")
+    let form = HttpField("Content-Type", "application/x-www-form-urlencoded")
+    let cases = [
+        (HttpMethod.get, "/i/x?token=secret", json, "", 400), (.post, "/form", HttpField("Content-Type", "text/plain"), "a=1", 415),
+        (.post, "/form", form, "a&".repeated(2000), 400), (.post, "/json", json, "{", 400), (.post, "/json", json, "{\"quantity\":0}", 400),
+        (.post, "/json", form, "{}", 415), (.post, "/small", form, "long", 413), (.get, "/amounts/a?size=x", json, "", 400), (.get, "/amounts/a", json, "", 400),
+        (.post, "/amounts", json, "{", 400), (.post, "/amounts", json, "{\"quantity\":0}", 400),
+    ]
+    for (i, (method, target, type, text, status)) in cases.enumerated() {
+        let response = await call(app, method, target, [type], body: HttpBody(text: text))
+        expect(response.status.code == status && response.contentType == "application/problem+json", "\(method.name) \(target): \(response.status.code)")
+        if middleware == "log" {
+            require(log.lines().count == i + 1)
+            let line = log.lines()[i]
+            expect(line.hasPrefix("INFO") && line.contains("status=\(status)") && !line.contains("error=") && !line.contains("secret"))
+        } else {
+            expect(log.lines().isEmpty)
+        }
+    }
+}
+
+@test(arguments: ["handler", "page"])
+fn whatTheHandlerThrowsStillReachesTheMiddleware(_ middleware: String) async throws {
+    let app = try answering(middleware, Logger("http", sinks: []))
+    expect((await call(app, .get, "/own")).status == .internalServerError)
+    // As does a service the application has not, which is its own fault.
+    expect((await call(app, .get, "/service")).status == .internalServerError)
+    let seven = await call(app, .post, "/amounts", [HttpField("Content-Type", "application/json")], body: HttpBody(text: "{\"quantity\":7}"))
+    expect(seven.status == .internalServerError)
+}
+
+@test
+fn aFilterStillSeesWhatBindingThrew() async throws {
+    let app = WebApplication()
+    app.use(ExceptionHandlerMiddleware(Logger("quiet", sinks: [])))
+    app.get("/{id}") { (id: RouteValue<Int>) in "\(id.value)" }.filter { context, next in
+        do {
+            return try await next.run(context)
+        } catch {
+            return TypedResults.text("\(error is BindingError)", status: .notFound)
+        }
+    }
+
+    let response = await call(app, .get, "/x")
+    expect(response.status == .notFound && try await response.body.text() == "true")
+}
+
+@test(arguments: ["none", "handler", "page", "timeout"])
+fn anErrorIsNotKeptAsTheContentWouldHaveBeen(_ middleware: String) async throws {
+    let clock = TestClock()
+    let app = try answering(middleware, Logger("quiet", sinks: []))
+    if middleware == "timeout" {
+        var options = RequestTimeoutOptions()
+        options.defaultTimeout = .seconds(1)
+        app.use(RequestTimeoutMiddleware(options, clock: clock))
+    }
+
+    app.get("/kept") { (context: RequestContext) throws -> String in
+        for (name, value) in [
+            ("cache-control", "public, max-age=3600"), ("ETag", "\"v1\""), ("Expires", "Thu, 01 Jan 2099 00:00:00 GMT"), ("Last-Modified", "Thu, 01 Jan 2020 00:00:00 GMT"),
+            ("Content-Encoding", "gzip"), ("X-Request-Id", "7"),
+        ] {
+            context.responseHeaders.add(name, value)
+        }
+
+        context.setCookie(CookieOptions(name: "a"), "b")
+        try await clock.sleep(for: .seconds(middleware == "timeout" ? 5 : 0))
+        throw ParseError.Empty
+    }
+
+    let answer = Task.spawn { (await app.handle(HttpServerRequest(.get, "/kept"))).headers }
+    if middleware == "timeout" {
+        try await clock.waitForSleepers(2)
+        await clock.advance(by: .seconds(1))
+    }
+
+    let headers = await answer.value
+    expect(headers.values(for: "Cache-Control") == ["no-store"])
+    for name in ["ETag", "Expires", "Last-Modified", "Content-Encoding"] {
+        expect(!headers.contains(name), name)
+    }
+
+    expect(headers["X-Request-Id"] == "7" && headers["Set-Cookie"]!.hasPrefix("a=b"))
+}
+
+@test
+fn anErrorsAnswerMaySayHowItIsKept() async throws {
+    let app = WebApplication()
+    app.use(ExceptionHandlerMiddleware(Logger("quiet", sinks: [])) { context, _ in
+        context.responseHeaders.add("Cache-Control", "max-age=5")
+        return HttpResponse(.serviceUnavailable)
+    })
+
+    app.get("/") { (context: RequestContext) throws -> String in
+        context.responseHeaders.add("Cache-Control", "max-age=3600")
+        throw ParseError.Empty
+    }
+
+    expect((await call(app, .get, "/")).headers.values(for: "Cache-Control") == ["max-age=5"])
+}
+
+@test(timeout: .seconds(60))
+fn aHandlerThatWatchesTheTokenAloneIsStoppedAtItsLimit() async throws {
+    let clock = TestClock()
+    var options = RequestTimeoutOptions()
+    options.defaultTimeout = .seconds(1)
+    let app = WebApplication()
+    app.use(RequestTimeoutMiddleware(options, clock: clock))
+    let stopped = Mutex(false)
+    app.get("/watch") { (context: RequestContext) in
+        // A task of its own, which the handler's cancelling does not reach.
+        let token = context.cancellation
+        let watching = Task.detached { await token.cancellationRequested() }
+        _ = await watching.value
+        stopped.withLock { $0 = true }
+        return "stopped"
+    }
+
+    let answer = Task.spawn { (await app.handle(HttpServerRequest(.get, "/watch"))).status }
+    try await clock.waitForSleepers(1)
+    await clock.advance(by: .milliseconds(999))
+    expect(!stopped.withLock { $0 })
+    await clock.advance(by: .milliseconds(1))
+    expect(await answer.value == HttpStatus.gatewayTimeout && stopped.withLock { $0 })
+}
+
+// A handler that sets the session and throws, with nothing that answers it
+// but the application, or a middleware outside of the session's or inside.
+@test(arguments: ["none", "outside", "inside"])
+fn aSessionIsSavedWhenItsHandlerThrows(_ place: String) async throws {
+    let clock = TestClock()
+    var options = SessionOptions()
+    options.idleTimeout = .minutes(5)
+    let app = WebApplication()
+    if place == "outside" {
+        app.use(ExceptionHandlerMiddleware(Logger("quiet", sinks: [])))
+    }
+
+    app.use(SessionMiddleware(MemoryDistributedCache(clock: clock), options: options))
+    if place == "inside" {
+        app.use(ExceptionHandlerMiddleware(Logger("quiet", sinks: [])))
+    }
+
+    app.get("/fail/{value}") { (value: RouteValue<String>, context: RequestContext) throws -> String in
+        context.session!["a"] = value.value
+        throw ParseError.Empty
+    }
+
+    app.get("/renew") { (context: RequestContext) throws -> String in
+        context.session!.renew()
+        throw ParseError.Empty
+    }
+
+    app.get("/idle") { () throws -> String in
+        throw ParseError.Empty
+    }
+
+    app.get("/get") { (context: RequestContext) in context.session!["a"] ?? "-" }
+    let failed = await call(app, .get, "/fail/1")
+    expect(failed.status == .internalServerError)
+    let cookie = HttpField("Cookie", require(failed.headers["Set-Cookie"]).split(';')[0].toString())
+    expect(try await (await call(app, .get, "/get", [cookie])).body.text() == "1")
+    _ = await call(app, .get, "/fail/2", [cookie])
+    expect(try await (await call(app, .get, "/get", [cookie])).body.text() == "2")
+    // The idle time is counted from the request that threw.
+    await clock.advance(by: .minutes(4))
+    _ = await call(app, .get, "/idle", [cookie])
+    await clock.advance(by: .minutes(4))
+    expect(try await (await call(app, .get, "/get", [cookie])).body.text() == "2")
+    let renewed = await call(app, .get, "/renew", [cookie])
+    let other = HttpField("Cookie", require(renewed.headers["Set-Cookie"]).split(';')[0].toString())
+    expect(renewed.status == .internalServerError && other.value != cookie.value)
+    expect(try await (await call(app, .get, "/get", [cookie])).body.text() == "-")
+    expect(try await (await call(app, .get, "/get", [other])).body.text() == "2")
+}
+
+// A store that finds nothing and keeps nothing.
+@immutable
+final class BrokenStore: DistributedCache {
+    init() { }
+
+    async fn get(_ key: String) throws -> U8[]? {
+        return none
+    }
+
+    async fn set(_ key: String, _ value: U8[], options: CacheEntryOptions) throws {
+        throw IoError.InvalidData(what: "the store is away")
+    }
+
+    async fn refresh(_ key: String) throws { }
+
+    async fn remove(_ key: String) throws { }
+}
+
+@test
+fn aSessionThatCannotBeSavedHidesNoError() async throws {
+    let sink = InMemoryLogSink()
+    let app = WebApplication(services: try logging(sink))
+    app.use(SessionMiddleware(BrokenStore()))
+    app.get("/{n}") { (context: RequestContext) throws -> String in
+        context.session!["a"] = "1"
+        throw BindingError.Invalid("n", "it is no number")
+    }
+
+    expect((await call(app, .get, "/x")).status == .badRequest)
+    require(sink.records.count == 1)
+    expect(sink.records[0].name == "Sable.Web" && sink.records[0].message == "a session could not be saved" && sink.records[0].field("error")!.contains("away"))
+}
+
+// An application of one request at once, whose downloads come from the pipe.
+fn oneAtOnce(_ pipe: Pipe, isGlobal: Bool = false) -> WebApplication {
+    let clock = TestClock()
+    var options = RateLimiterOptions()
+    let one = RateLimitPartition.shared(clock: clock) { ConcurrencyLimiter(permitLimit: 1) }
+    if isGlobal {
+        options.global = one
+    } else {
+        options.policies["one"] = one
+    }
+
+    let app = WebApplication()
+    app.use(RateLimitingMiddleware(options))
+    let reader = pipe.reader
+    let stream = app.get("/stream") { () in TypedResults.stream(reader) }
+    let text = app.get("/text") { () in "text" }
+    if !isGlobal {
+        stream.requireRateLimiting("one")
+        text.requireRateLimiting("one")
+    }
+
+    return app
+}
+
+@test(arguments: [("read", false), ("read", true), ("closed", false), ("dropped", false)])
+fn aLeaseIsHeldUntilTheBodyIsOver(_ how: String, _ isGlobal: Bool) async throws {
+    let pipe = Pipe()
+    let app = oneAtOnce(pipe, isGlobal: isGlobal)
+    // One whose body is at hand holds nothing.
+    let text = await call(app, .get, "/text")
+    expect(text.status == .ok)
+    var first: HttpResponse? = await call(app, .get, "/stream")
+    expect(first!.status == .ok)
+    expect((await call(app, .get, "/text")).status == .tooManyRequests)
+    try await pipe.writer.write([1, 2])
+    expect(try await first!.body.read(upTo: 8) == [1, 2])
+    expect((await call(app, .get, "/text")).status == .tooManyRequests)
+    match how {
+        case "read" => {
+            await pipe.writer.complete()
+            expect(try await first!.body.read(upTo: 8).isEmpty)
+        }
+        case "closed" => first!.body.close()
+        default       => first = none
+    }
+
+    expect((await call(app, .get, "/text")).status == .ok)
+    expect(try await text.body.text() == "text")
+}
+
+struct FailingReader: AsyncReader {
+    async fn read(upTo count: Int) throws(IoError) -> U8[] {
+        throw .InvalidData(what: "the disk")
+    }
+}
+
+@test
+fn aLeaseIsReleasedWhenReadingTheBodyFails() async throws {
+    let app = oneAtOnce(Pipe())
+    app.get("/fails") { () in TypedResults.stream(FailingReader()) }.requireRateLimiting("one")
+    for _ in 0..<2 {
+        let response = await call(app, .get, "/fails")
+        expect((await call(app, .get, "/text")).status == .tooManyRequests)
+        await expectThrows { _ = try await response.body.bytes() }
+        expect((await call(app, .get, "/text")).status == .ok)
+        // The response is held until here.
+        expect(response.status == .ok)
+    }
+}
+
+@test(timeout: .seconds(60))
+fn aLeaseIsHeldWhileAWebSocketsHandlerRuns() async throws {
+    let app = oneAtOnce(Pipe())
+    app.webSocket("/chat") { socket, _ in
+        while try await socket.receive() != none { }
+    }.requireRateLimiting("one")
+
+    let socket = try await TestServer(app).webSocket("/chat")
+    expect((await call(app, .get, "/text")).status == .tooManyRequests)
+    try await socket.close()
+    // The handler ends once it has read the close.
+    var status = HttpStatus.tooManyRequests
+    for _ in 0..<1000 {
+        status = (await call(app, .get, "/text")).status
+        if status == .ok {
+            break
+        }
+
+        await Task.settle()
+    }
+
+    expect(status == .ok)
+}
+
+@test
+fn aKeptPageIsAnswered304ToWhoHasIt() async throws {
+    let clock = TestClock()
+    let app = WebApplication()
+    app.use(OutputCacheMiddleware(clock: clock))
+    app.get("/page") { () in
+        var response = TypedResults.text("0123456789")
+        for (name, value) in [
+            ("ETag", "\"v1\""), ("Last-Modified", "Wed, 01 Jan 2020 00:00:00 GMT"), ("Cache-Control", "public, max-age=60"), ("Content-Language", "en"), ("X-Own", "a"),
+        ] {
+            response.headers.add(name, value)
+        }
+
+        return response
+    }.cacheOutput()
+
+    // Neither validator, and an age of its own.
+    app.get("/plain") { () in
+        var response = TypedResults.text("plain")
+        response.headers.add("Age", "100")
+        return response
+    }.cacheOutput()
+
+    for target in ["/page", "/plain"] {
+        expect((await call(app, .get, target)).headers["X-Cache"] == none)
+    }
+
+    await clock.advance(by: .milliseconds(7900))
+    for (name, value, status) in [
+        ("If-None-Match", "\"v1\"", 304), ("If-None-Match", "\"v0\", W/\"v1\"", 304), ("If-None-Match", "*", 304), ("If-None-Match", "\"v2\"", 200),
+        ("If-Modified-Since", "Wed, 01 Jan 2020 00:00:00 GMT", 304), ("If-Modified-Since", "Tue, 31 Dec 2019 23:59:59 GMT", 200), ("If-Modified-Since", "x", 200),
+        ("X-Other", "\"v1\"", 200),
+    ] {
+        for method in [HttpMethod.get, .head] {
+            let hit = await call(app, method, "/page", [HttpField(name, value)])
+            expect(hit.status.code == status && hit.headers["X-Cache"] == "HIT", "\(name): \(value)")
+            expect(hit.headers.values(for: "Age") == ["7"] && hit.headers["ETag"] == "\"v1\"" && hit.headers["Cache-Control"] == "public, max-age=60")
+            expect(hit.headers["X-Own"] == "a" && (hit.headers["Content-Type"] == none) == (status == 304))
+            expect(hit.headers["Content-Language"] == (status == 304 ? none : "en"))
+            expect(try await hit.body.text() == (status == 304 ? "" : "0123456789"))
+        }
+    }
+
+    // The tag is asked for before the date.
+    let both = [HttpField("If-None-Match", "\"v2\""), HttpField("If-Modified-Since", "Wed, 01 Jan 2020 00:00:00 GMT")]
+    expect((await call(app, .get, "/page", both)).status == .ok)
+    let plain = await call(app, .get, "/plain", [HttpField("If-None-Match", "\"v1\""), HttpField("If-Modified-Since", "Wed, 01 Jan 2020 00:00:00 GMT")])
+    expect(plain.status == .ok && plain.headers.values(for: "Age") == ["107"])
+}
+
+@controller("many")
+final class ManyController {
+    init() { }
+
+    @post("list")
+    fn list(@body all: Amount[]) -> Int {
+        return all.count
+    }
+
+    @post("list-or-none")
+    fn listOrNone(@body all: Amount[]?) -> Int {
+        return all?.count ?? -1
+    }
+
+    @post("map")
+    fn map(@body all: Dictionary<String, Amount>) -> Int {
+        return all.count
+    }
+
+    @post("found")
+    fn found(@body _all: Amount[], found: ValidationResult) -> String {
+        return found.failures.map(\.path).joined(separator: ",")
+    }
+}
+
+@test
+fn eachOfABodysValuesIsValidated() async throws {
+    let app = WebApplication()
+    app.post("/minimal/list") { (all: JsonBody<Amount[]>) in "\(all.value.count)" }
+    app.post("/minimal/list-or-none") { (all: JsonBody<Amount[]?>) in "\(all.value?.count ?? -1)" }
+    app.post("/minimal/map") { (all: JsonBody<Dictionary<String, Amount>>) in "\(all.value.count)" }
+    app.post("/plain") { (all: JsonBody<Int[]>) in "\(all.value.count)" }
+    try app.mapActions(ManyController.actions())
+    let json = [HttpField("Content-Type", "application/json")]
+    for base in ["/minimal", "/many"] {
+        for (path, valid, invalid, at) in [
+            ("list", "[{\"quantity\":1},{\"quantity\":2}]", "[{\"quantity\":1},{\"quantity\":0}]", "[1].quantity"),
+            ("list-or-none", "[{\"quantity\":1},{\"quantity\":2}]", "[{\"quantity\":0}]", "[0].quantity"),
+            ("map", "{\"a\":{\"quantity\":1},\"b\":{\"quantity\":2}}", "{\"a\":{\"quantity\":1},\"b\":{\"quantity\":0}}", "[b].quantity"),
+        ] {
+            let taken = await call(app, .post, "\(base)/\(path)", json, body: HttpBody(text: valid))
+            expect(taken.status == .ok && try await taken.body.text() == "2", "\(base)/\(path)")
+            let refused = await call(app, .post, "\(base)/\(path)", json, body: HttpBody(text: invalid))
+            let text = try await refused.body.text()
+            expect(refused.status == .badRequest && text.contains("\"\(at)\""), text)
+        }
+    }
+
+    expect((await call(app, .post, "/plain", json, body: HttpBody(text: "[0]"))).status == .ok)
+    let found = await call(app, .post, "/many/found", json, body: HttpBody(text: "[{\"quantity\":0},{\"quantity\":0}]"))
+    expect((try await found.body.text()).contains("[0].quantity,[1].quantity"))
 }

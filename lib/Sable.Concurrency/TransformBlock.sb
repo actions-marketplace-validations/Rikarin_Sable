@@ -78,7 +78,9 @@ public final class TransformBlock<Input: Sendable, Output: Sendable>: DataflowTa
     /// has, to the first that takes it. With `propagateCompletion`, the
     /// target is completed — or faulted — once this block has given its
     /// last item, and the target faulting faults this one. A link with
-    /// `maxMessages` goes after so many.
+    /// `maxMessages`, at least 1, goes after so many. An item that no link takes, or whose
+    /// target ended before it had room, waits at the head of what the block
+    /// holds, for `receive` or for another link, and the others behind it.
     public fn link<Target: DataflowTarget>(to target: Target, propagateCompletion: Bool = false, maxMessages: Int? = none, where accepts: @escaping @Sendable (Output) -> Bool = { _ in true })
         where Target.Input == Output, Target: Sendable {
         let engine = self.engine

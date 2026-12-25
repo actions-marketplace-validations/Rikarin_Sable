@@ -583,3 +583,153 @@ fn main() {
         print("\(error)")
     }
 }
+//=== errors-of-flags-enums-are-caught-by-their-type
+//@ run: run
+//@ run: run -O0
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// An error of a `@flags` enum was thrown as its integer: 'catch let e as
+// Write' took a 'Read', and each described itself as a number (#2119).
+module Test
+
+@flags enum Read: Error { Missing, Denied, Broken }
+@flags enum Write: Error { Full, Slow }
+@flags enum Small: U8, Error { One, Two }
+
+fn t(_ k: Int) throws {
+    if k == 0 {
+        throw Read.Missing | Read.Broken
+    }
+
+    if k == 1 {
+        throw Write.Slow
+    }
+
+    throw Small.Two
+}
+
+fn typed(_ k: Int) throws(Read) -> Int {
+    if k > 0 {
+        throw .Denied
+    }
+
+    return k
+}
+
+fn passed<E: Error>(_ f: () throws(E) -> Int) throws(E) -> Int => try f()
+
+fn asked(_ k: Int) {
+    do {
+        try t(k)
+    } catch {
+        print("any: \(error)")
+        let a: any Any = error
+        print("as Read \(a as? Read), as Write \(a as? Write), as Small \(a as? Small), as Int \(a as? Int)")
+        print("\(error is Read) \(error is Write) \(error is Small)")
+    }
+
+    do {
+        try t(k)
+    } catch let e as Write {
+        print("write \(e)")
+    } catch let e as Read {
+        print("read \(e) \(e.contains(.Broken))")
+    } catch let e as Small {
+        print("small \(e)")
+    } catch {
+        print("neither")
+    }
+}
+
+fn widened(_ k: Int) throws -> Int => try typed(k)
+
+fn main() {
+    for k in 0..<3 {
+        asked(k)
+    }
+
+    do {
+        print(try typed(1))
+    } catch {
+        print("typed \(error) \(error == .Denied)")
+    }
+
+    do {
+        print(try passed({ () throws(Read) -> Int in try typed(1) }))
+    } catch {
+        print("passed \(error)")
+    }
+
+    do {
+        print(try widened(1))
+    } catch let e as Write {
+        print("wrong \(e)")
+    } catch let e as Read {
+        print("widened \(e)")
+    } catch {
+        print("neither")
+    }
+
+    let f: () throws -> Int = { try typed(1) }
+    print("\(try? f())")
+    let kept: any Error = Write.Full | Write.Slow
+    print("\(kept) \(kept is Write) \(kept is Read)")
+}
+//=== what-an-extension-of-error-adds-is-used-on-an-any-error
+//@ run: run -O2
+//@ env: SABLE_CHECK_LEAKS=1
+//@ agree: interpret
+module Main
+// #2135: what an extension of Error adds is used on an 'any Error' too.
+struct E: Error {
+    let n: Int
+}
+struct Named: Error {
+    let name: String
+    var description: String => "named \(name)"
+}
+extension Error {
+    fn twice(_ x: Int) -> Int => x * 2
+    var tag: String => "<\(self)>"
+    fn plain() -> String => "plain \(tag)"
+    fn same<T>(_ value: T) -> T => value
+    fn asNamed() -> Named? => self as? Named
+    subscript(_ i: Int) -> Int => i + 1
+    fn failing() throws -> Int {
+        throw self
+    }
+    mutating fn poked() -> String => "poked \(self)"
+}
+fn generic<T: Error>(_ e: T) -> String => e.plain() + e.tag
+fn fails(_ named: Bool) throws {
+    if named { throw Named { name: "x" } }
+    throw E(n: 1)
+}
+
+fn main() {
+    for named in [false, true] {
+        do {
+            try fails(named)
+        } catch {
+            print("\(error.twice(4)) \(error.tag) \(error.plain())")
+            print("\(generic(error)) \(error.same(3)) \(error[7])")
+            print(error.asNamed()?.name ?? "not named")
+            do {
+                print(try error.failing())
+            } catch {
+                print("again \(error.tag)")
+            }
+        }
+    }
+    var kept: any Error = E(n: 2)
+    print(kept.poked())
+    kept = Named { name: "y" }
+    print(kept.tag)
+    let maybe: (any Error)? = kept
+    print("\(maybe?.tag ?? "none") \(maybe?.twice(1) ?? 0)")
+    print([kept, E(n: 3)].map({ $0.tag }))
+}
+//=== what-an-extension-of-error-adds-is-used-on-an-any-error-unoptimised
+//@ source: what-an-extension-of-error-adds-is-used-on-an-any-error
+//@ run: run -O0
+//@ env: SABLE_CHECK_LEAKS=1

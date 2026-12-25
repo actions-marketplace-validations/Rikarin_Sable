@@ -1,5 +1,6 @@
 module Sable.Web.Server
 
+import Sable.Concurrency
 import Sable.IO
 import Sable.Net
 import Sable.Net.Quic
@@ -221,32 +222,55 @@ final class ServerTransport: AsyncReader, AsyncWriter {
         raw.close()
     }
 
-    /// How long a connection ended for a fault waits for the client to
-    /// close, its bytes read past (nginx's lingering_timeout).
-    static var lingerTimeout: Duration => .seconds(5)
+    // ---- The end of a connection whose client may still be sending --------
+    //
+    // A socket closed with bytes unread is reset, and the reset may take with
+    // it what was written last, before the client has read it. So the server
+    // ends its side, reads past what the client still sends until it closes
+    // too, and closes then (nginx's lingering close). `linger` is all of it;
+    // HTTP/2, whose frames another task reads meanwhile, does the two parts
+    // by themselves.
 
-    /// The end sent (TLS's close_notify, then TCP's), and what the client
-    /// still sends read past, up to 64 KiB, until it closes or the read
-    /// fails (the connection's timer closing it): a socket closed with
-    /// bytes unread is reset, and what was written last may be lost before
-    /// the client reads it.
-    fn readPastBeforeClosing() async {
+    /// How long the client may send nothing before it is waited for no more,
+    /// how long all of it may take, and the most bytes that are read past.
+    static var lingerTimeout: Duration => .seconds(5)
+    static var lingerTime: Duration => .seconds(30)
+    static var lingerByteCount: Int => 64 << 20
+
+    /// This end's side ended, what was written read to its end by the client,
+    /// and what it sends read past for a while. The connection is the
+    /// caller's to close then.
+    fn linger() async {
+        await finishWriting()
+        await readPast()
+    }
+
+    /// The end sent: TLS's close_notify, then TCP's. A client that does not
+    /// take what is written before it is waited for as long as one that sends
+    /// nothing is.
+    fn finishWriting() async {
+        timer.expire(after: ServerTransport.lingerTimeout)
         if let secure = tls {
             try? await secure.close()
         }
 
         raw.finishWriting()
-        var left = 65536
+    }
+
+    /// What the client still sends read past, until it closes or has had its
+    /// time or its bytes, which the connection's timer closes it for, too.
+    fn readPast() async {
+        let last = timer.deadline(after: ServerTransport.lingerTime)!
+        var left = ServerTransport.lingerByteCount
+        var room = U8[](repeating: 0, count: 16384)
         while left > 0 {
-            guard let bytes = try? await raw.read(upTo: left) else {
+            let next = timer.deadline(after: ServerTransport.lingerTimeout)!
+            timer.expire(at: next < last ? next : last)
+            guard let count = try? await raw.read(into: &room[0...]), count > 0 else {
                 return
             }
 
-            if bytes.isEmpty {
-                return
-            }
-
-            left -= bytes.count
+            left -= count
         }
     }
 }
@@ -259,7 +283,12 @@ final class BoundListener {
     let unix: UnixListener?
     let quic: QuicListener?
 
-    init(_ endpoint: ServerEndpoint, tcp: TcpListener?, unix: UnixListener?, quic: QuicListener?) {
+    /// The file the Unix socket made, to be removed with it: none for one the
+    /// process was given, or once it is.
+    let file: Mutex<FileMetadata?>
+
+    init(_ endpoint: ServerEndpoint, tcp: TcpListener?, unix: UnixListener?, quic: QuicListener?, file: FileMetadata? = none) {
+        self.file = Mutex(file)
         self.endpoint = endpoint
         self.tcp = tcp
         self.unix = unix
@@ -269,14 +298,24 @@ final class BoundListener {
     /// The endpoint's listeners, bound. HTTP/3 needs TLS's certificates
     /// (InvalidInput without them) and a TCP address; it listens on the
     /// UDP port of the TCP listener's, the one the system chose for port 0.
-    static fn bind(_ endpoint: ServerEndpoint) throws(IoError) -> BoundListener {
+    /// Certificates that can answer no client are InvalidData.
+    static fn bind(_ endpoint: ServerEndpoint) async throws(IoError) -> BoundListener {
+        if let certificates = endpoint.certificates {
+            do {
+                try certificates.current.validate()
+            } catch {
+                throw .InvalidData(what: "the TLS certificates of \(endpoint.address): \(error.description())")
+            }
+        }
+
         let protocols = endpoint.protocols
         if case .Unix(let path) = endpoint.address {
             if !protocols.http1 && !protocols.http2 {
                 throw .Unsupported(what: "HTTP/3 over a Unix socket")
             }
 
-            return BoundListener(endpoint, tcp: none, unix: try UnixListener.bind(path, backlog: endpoint.backlog, replacing: true), quic: none)
+            let listener = try await BoundListener.bindUnix(path, backlog: endpoint.backlog)
+            return BoundListener(endpoint, tcp: none, unix: listener, quic: none, file: try? File.metadata(path, followLinks: false))
         }
 
         if case .Descriptor(let number) = endpoint.address {
@@ -284,7 +323,17 @@ final class BoundListener {
                 throw .Unsupported(what: "HTTP/3 over a socket given by descriptor")
             }
 
-            return BoundListener(endpoint, tcp: try TcpListener.adopting(descriptor: number), unix: none, quic: none)
+            do {
+                return BoundListener(endpoint, tcp: try TcpListener.adopting(descriptor: number), unix: none, quic: none)
+            } catch IoError.InvalidInput(_) {
+                // Left open: it may be a Unix socket.
+            }
+
+            do {
+                return BoundListener(endpoint, tcp: none, unix: try UnixListener.adopting(descriptor: number), quic: none)
+            } catch IoError.InvalidInput(_) {
+                throw .InvalidInput(path: "descriptor \(number), which is neither a TCP listener nor a listening Unix socket")
+            }
         }
 
         guard case .Tcp(let address) = endpoint.address else {
@@ -311,6 +360,50 @@ final class BoundListener {
         }
     }
 
+    /// A Unix socket listening at the path: AddressInUse where a program
+    /// still listens by the file there, which is replaced where none does.
+    static fn bindUnix(_ path: String, backlog: Int) async throws(IoError) -> UnixListener {
+        do {
+            return try .bind(path, backlog: backlog)
+        } catch IoError.AddressInUse(let address) {
+            var isStale = false
+            do {
+                try await UnixStream.connect(path, timeout: .seconds(1)).close()
+            } catch {
+                // Any other failure, as of a queue that is full or a file that
+                // is another user's, does not say that nobody listens.
+                isStale = match error {
+                    case .ConnectionRefused(_) => true
+                    case .NotFound(_)          => true
+                    default                    => false
+                }
+            }
+
+            if !isStale {
+                throw .AddressInUse(address: address)
+            }
+
+            return try .bind(path, backlog: backlog, replacing: true)
+        }
+    }
+
+    /// The Unix socket's file removed, unless another program has put its own
+    /// there since. Before the socket is closed: while it is open, no other
+    /// file has its number, and a server that starts finds the path taken.
+    fn removeFile() {
+        let kept = file.withLock { file in
+            let kept = file
+            file = none
+            return kept
+        }
+
+        guard let made = kept, let listener = unix, let there = try? File.metadata(listener.path, followLinks: false), there.isSameFile(as: made) else {
+            return
+        }
+
+        try? File.remove(listener.path)
+    }
+
     /// What QUIC's bind failed with: the system's own error where the
     /// machine has not the address' family, else that it is in use.
     static fn failure(_ error: QuicError, at address: SocketAddress) -> IoError {
@@ -322,82 +415,64 @@ final class BoundListener {
     }
 
     /// TCP's listener at the address, and QUIC's where there are
-    /// certificates for it.
+    /// certificates for it, on the UDP port of TCP's.
     static fn bind(_ endpoint: ServerEndpoint, at address: SocketAddress, _ certificates: ServerCertificates?) throws(IoError) -> BoundListener {
-        let protocols = endpoint.protocols
-        // HTTP/3 listens on the UDP port of TCP's. Where the system chooses
-        // the port, one free for TCP may be another socket's for UDP, or
-        // one the system keeps (Windows' excluded ranges, which ports given
-        // one after the other can fall in a run of): another is chosen, a
-        // bounded number of times, every other time by UDP and taken by TCP.
-        let attempts = address.port == 0 && (protocols.http1 || protocols.http2) && protocols.http3 ? 16 : 1
-        var attempt = 0
-        while true {
-            attempt += 1
-            var quic: QuicListener? = none
-            var at = address
-            if attempt % 2 == 0 {
-                if let given = certificates {
-                    do {
-                        let listener = try BoundListener.bindQuic(at, given, endpoint)
-                        quic = listener
-                        at = SocketAddress(address.ip, port: listener.localAddress.port)
-                    } catch {
-                        if attempt < attempts {
-                            continue
-                        }
+        let isTcp = endpoint.protocols.http1 || endpoint.protocols.http2
+        if let certificates, isTcp && address.port == 0 {
+            var generator = SystemRandomNumberGenerator()
+            let both = try SharedPort.bind(
+                tcp: { (port) throws(IoError) in
+                    let listener = try TcpListener.bind(SocketAddress(address.ip, port: port), backlog: endpoint.backlog, dualStack: endpoint.dualStack)
+                    return (listener, listener.port)
+                },
+                udp: { (port) throws(IoError) in
+                    let listener = try BoundListener.quic(SocketAddress(address.ip, port: port), certificates, endpoint)
+                    return (listener, listener.localAddress.port)
+                },
+                closeTcp: { $0.close() },
+                closeUdp: {
+                    certificates.forget($0)
+                    $0.close()
+                },
+                using: &generator
+            )
 
-                        throw failure(error, at: at)
-                    }
-                }
-            }
+            return BoundListener(endpoint, tcp: both.tcp, unix: none, quic: both.udp)
+        }
 
-            var tcp: TcpListener? = none
-            if protocols.http1 || protocols.http2 {
-                do {
-                    let listener = try TcpListener.bind(at, backlog: endpoint.backlog, dualStack: endpoint.dualStack)
-                    tcp = listener
-                    at = SocketAddress(address.ip, port: listener.port)
-                } catch {
-                    quic?.close()
-                    if quic != none && attempt < attempts {
-                        continue
-                    }
+        let tcp = isTcp ? try TcpListener.bind(address, backlog: endpoint.backlog, dualStack: endpoint.dualStack) : none
+        guard let certificates else {
+            return BoundListener(endpoint, tcp: tcp, unix: none, quic: none)
+        }
 
-                    throw error
-                }
-            }
+        do {
+            return BoundListener(endpoint, tcp: tcp, unix: none, quic: try BoundListener.quic(address, certificates, endpoint))
+        } catch {
+            tcp?.close()
+            throw error
+        }
+    }
 
-            if quic == none {
-                if let given = certificates {
-                    do {
-                        quic = try BoundListener.bindQuic(at, given, endpoint)
-                    } catch {
-                        tcp?.close()
-                        if attempt < attempts {
-                            continue
-                        }
-
-                        throw failure(error, at: at)
-                    }
-                }
-            }
-
-            return BoundListener(endpoint, tcp: tcp, unix: none, quic: quic)
+    /// QUIC's listener at the address, or what its bind failed with.
+    static fn quic(_ address: SocketAddress, _ certificates: ServerCertificates, _ endpoint: ServerEndpoint) throws(IoError) -> QuicListener {
+        do {
+            return try BoundListener.bindQuic(address, certificates, endpoint)
+        } catch {
+            throw failure(error, at: address)
         }
     }
 
     /// QUIC's listener at the address, of HTTP/3's ALPN.
     static fn bindQuic(_ address: SocketAddress, _ certificates: ServerCertificates, _ endpoint: ServerEndpoint) throws(QuicError) -> QuicListener {
-        var tls = certificates.current
-        tls.applicationProtocols = ["h3"]
-        var options = QuicListenerOptions(tls: tls)
+        var options = QuicListenerOptions(tls: ServerCertificates.http3(certificates.current))
         options.backlog = endpoint.backlog
         if let given = endpoint.quic {
             options.connection = given
         }
 
-        return try .bind(address, dualStack: endpoint.dualStack, options: options)
+        let listener = try QuicListener.bind(address, dualStack: endpoint.dualStack, options: options)
+        certificates.keep(listener)
+        return listener
     }
 
     /// Where it listens: for TCP, with the port the system chose; for
@@ -451,6 +526,7 @@ final class BoundListener {
         }
 
         if let listener = unix {
+            removeFile()
             listener.close()
         }
     }
@@ -458,6 +534,7 @@ final class BoundListener {
     fn close() {
         closeStreams()
         if let listener = quic {
+            endpoint.certificates?.forget(listener)
             listener.close()
         }
     }

@@ -2,6 +2,7 @@ module Sable.Web
 
 import Sable.Net.Http
 import Sable.Time
+import Sable.Validation
 import Sable.Web.Server
 
 /// The middleware that answers a request over plain HTTP with a redirect
@@ -12,7 +13,9 @@ import Sable.Web.Server
 /// HTTP while it is set up); 308 once it is for good. With no port given
 /// the redirect keeps the host and leaves the port to the scheme's
 /// (443). A request over HTTPS goes on; one whose scheme a proxy said
-/// (`ForwardedHeadersMiddleware`, before this) is taken at its word.
+/// (`ForwardedHeadersMiddleware`, before this) is taken at its word. A
+/// request whose `Host` is not a host, with a port or not, is answered 400:
+/// a URL made of it could be another site's.
 ///
 /// ```sable
 /// let app = WebApplication()
@@ -40,7 +43,10 @@ public final class HttpsRedirectionMiddleware: Middleware {
             return try await next.run(context)
         }
 
-        var host = HostFilteringOptions.hostOf(request.authority)
+        guard var host = HostFilteringOptions.hostOf(request.authority) else {
+            return try ProblemDetails.of(.badRequest).response(in: context)
+        }
+
         if host.isEmpty {
             // Nowhere to send it: answered as it is.
             return try await next.run(context)
@@ -103,9 +109,9 @@ public struct HstsOptions: Sendable {
 }
 
 /// The middleware that adds `Strict-Transport-Security` to responses over
-/// HTTPS (RFC 6797 §7.2 forbids it over HTTP): ASP.NET Core's
-/// `HstsMiddleware`. Not for development, where `localhost` is excluded
-/// anyway.
+/// HTTPS, an error's among them (RFC 6797 §7.2, which forbids it over
+/// HTTP): ASP.NET Core's `HstsMiddleware`. Not for development, where
+/// `localhost` is excluded anyway.
 ///
 /// ```sable
 /// let app = WebApplication()
@@ -123,20 +129,30 @@ public final class HstsMiddleware: Middleware {
     }
 
     public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
-        var response = try await next.run(context)
-        let request = context.request
-        if request.scheme != "https" {
+        do {
+            var response = try await next.run(context)
+            if isSent(to: context.request) {
+                response.headers.set("Strict-Transport-Security", options.headerValue)
+            }
+
             return response
+        } catch {
+            // What answers it is outside: the context's fields reach that.
+            if isSent(to: context.request) {
+                context.responseHeaders.set("Strict-Transport-Security", options.headerValue)
+            }
+
+            throw error
+        }
+    }
+
+    /// Whether the request came over TLS, to a host that is not excluded.
+    fn isSent(to request: HttpServerRequest) -> Bool {
+        if request.scheme != "https" {
+            return false
         }
 
         let host = HostFilteringOptions.hostOf(request.authority)
-        for excluded in options.excludedHosts {
-            if excluded.asciiLowercased() == host {
-                return response
-            }
-        }
-
-        response.headers.set("Strict-Transport-Security", options.headerValue)
-        return response
+        return !options.excludedHosts.contains { $0.asciiLowercased() == host }
     }
 }

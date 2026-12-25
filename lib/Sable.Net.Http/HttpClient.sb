@@ -17,6 +17,15 @@ import Sable.Time
 /// too, and require a 2xx. The timeout is for all of that, and is measured
 /// on the clock given, so a test passes it a `TestClock`.
 ///
+/// Redirects are followed, by its handler (`HttpConnectionOptions
+/// .allowRedirects`), to other hosts too: a 303, and a 301 or 302 of a POST,
+/// as a GET with no body; a 307 or 308 with the method and the body sent
+/// again, to the host the server named, whoever that is. `Authorization`,
+/// `Cookie` and `Proxy-Authorization` are left behind where the origin is
+/// another, and so are the fields that `secretHeaders`, the client's or the
+/// request's, names; the body and every other field are not. A request that
+/// holds a secret there says `HttpRequest.onlySameOriginRedirects`.
+///
 /// ```sable
 /// let fake = FakeHttpHandler()
 /// fake.respond(.ok, text: "[1, 2, 3]")
@@ -37,6 +46,12 @@ public final class HttpClient {
     /// name.
     public let defaultHeaders: HttpHeaders
 
+    /// The names of the fields that are secret in every request, whether of
+    /// `defaultHeaders` or its own: added to its
+    /// `HttpRequest.secretHeaders`, so that a redirect to another origin is
+    /// followed without them.
+    public let secretHeaders: String[]
+
     /// How long a request may take; none for no limit.
     public let timeout: Duration?
 
@@ -51,11 +66,12 @@ public final class HttpClient {
     /// A client of the handler, its timeout measured on the clock.
     public init<C: Clock>(
         _ pipeline: any HttpHandler = HttpClientHandler(), baseAddress: Url? = none, defaultHeaders: HttpHeaders = HttpHeaders(),
-        timeout: Duration? = Duration.seconds(100), maxResponseContentBufferSize: Int = 2_147_483_647, clock: C
+        secretHeaders: String[] = [], timeout: Duration? = Duration.seconds(100), maxResponseContentBufferSize: Int = 2_147_483_647, clock: C
     ) {
         self.pipeline = pipeline
         self.baseAddress = baseAddress
         self.defaultHeaders = defaultHeaders
+        self.secretHeaders = secretHeaders
         self.timeout = timeout
         self.maxResponseContentBufferSize = maxResponseContentBufferSize
         sleep = { duration in try await clock.sleep(for: duration) }
@@ -64,9 +80,9 @@ public final class HttpClient {
     /// A client of the handler, its timeout on the monotonic clock.
     public convenience init(
         _ pipeline: any HttpHandler = HttpClientHandler(), baseAddress: Url? = none, defaultHeaders: HttpHeaders = HttpHeaders(),
-        timeout: Duration? = Duration.seconds(100), maxResponseContentBufferSize: Int = 2_147_483_647
+        secretHeaders: String[] = [], timeout: Duration? = Duration.seconds(100), maxResponseContentBufferSize: Int = 2_147_483_647
     ) {
-        self.init(pipeline, baseAddress: baseAddress, defaultHeaders: defaultHeaders, timeout: timeout,
+        self.init(pipeline, baseAddress: baseAddress, defaultHeaders: defaultHeaders, secretHeaders: secretHeaders, timeout: timeout,
             maxResponseContentBufferSize: maxResponseContentBufferSize, clock: MonotonicClock())
     }
 
@@ -83,7 +99,7 @@ public final class HttpClient {
     /// metrics are recorded, it is a client span, its context sent on in
     /// the request's headers, and it is measured (`Instrumentation`).
     public fn send(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
-        return try await limited { try await self.sendNow(request) }
+        return try await within(timeout, sleep, { limit in .Timeout(limit) }) { try await self.sendNow(request) }
     }
 
     /// The request sent, with the default headers, and traced and measured
@@ -91,9 +107,13 @@ public final class HttpClient {
     fn sendNow(_ request: HttpRequest) async throws(HttpError) -> HttpResponse {
         var outgoing = request
         for field in defaultHeaders {
-            if !outgoing.headers.contains(field.name) {
+            if !request.headers.contains(field.name) {
                 outgoing.headers.add(field.name, field.value)
             }
+        }
+
+        if !secretHeaders.isEmpty {
+            outgoing.secretHeaders.append(contentsOf: secretHeaders)
         }
 
         if Instrumentation.isRecording {
@@ -102,71 +122,6 @@ public final class HttpClient {
         }
 
         return try await pipeline.send(outgoing)
-    }
-
-    /// What the body throws, or its value, within the timeout: `Timeout`
-    /// once it has passed, the body cancelled.
-    fn limited<T>(_ body: async () throws(HttpError) -> T) async throws(HttpError) -> T {
-        guard let limit = timeout else {
-            return try await body()
-        }
-
-        let outcome = Mutex<Outcome<T, HttpError>?>(none)
-        let sleep = self.sleep
-        var finished = false
-        unsafe {
-            finished = await withTaskGroup(of: Bool.self) { group in
-                group.spawn {
-                    do {
-                        let value = try await body()
-                        outcome.withLock { $0 = .Ok(value) }
-                    } catch {
-                        outcome.withLock { $0 = .Err(error) }
-                    }
-
-                    return true
-                }
-
-                group.spawn {
-                    do {
-                        try await sleep(limit)
-                    } catch {
-                        return false
-                    }
-
-                    return false
-                }
-
-                let first = await group.next()!
-                group.cancelAll()
-                return first
-            }
-        }
-
-        if !finished {
-            if Task.isCancelled {
-                throw .Cancelled
-            }
-
-            throw .Timeout(limit)
-        }
-
-        // The tasks have ended: only this one has the lock.
-        let ended = unsafe {
-            outcome.withLock { $0 }
-        }
-
-        match ended! {
-            case .Ok(let value) => {
-                return value
-            }
-            case .Err(let error) => {
-                throw error
-            }
-            default => {
-                throw .Cancelled
-            }
-        }
     }
 
     /// The response to a GET of the URL.
@@ -198,7 +153,7 @@ public final class HttpClient {
     public fn getBytes(_ url: String) async throws(HttpError) -> U8[] {
         let request = HttpRequest(.get, try self.url(url))
         let most = maxResponseContentBufferSize
-        return try await limited {
+        return try await within(timeout, sleep, { limit in .Timeout(limit) }) {
             let response = try await HttpClient.successful(try await self.sendNow(request))
             return try await response.body.bytes(limit: most)
         }
@@ -208,7 +163,7 @@ public final class HttpClient {
     public fn getText(_ url: String) async throws(HttpError) -> String {
         let request = HttpRequest(.get, try self.url(url))
         let most = maxResponseContentBufferSize
-        return try await limited {
+        return try await within(timeout, sleep, { limit in .Timeout(limit) }) {
             let response = try await HttpClient.successful(try await self.sendNow(request))
             return try await response.body.text(limit: most)
         }
@@ -220,7 +175,7 @@ public final class HttpClient {
         var request = HttpRequest(.get, try self.url(url))
         request.headers.add("Accept", "application/json")
         let most = maxResponseContentBufferSize
-        return try await limited {
+        return try await within(timeout, sleep, { limit in .Timeout(limit) }) {
             let response = try await HttpClient.successful(try await self.sendNow(request))
             return try await response.body.json(type, limit: most)
         }
@@ -257,5 +212,68 @@ public final class HttpClient {
     /// The response to a PUT of the value, as JSON, to the URL.
     public fn putJson<T: Serializable>(_ url: String, _ value: T) async throws(HttpError) -> HttpResponse {
         return try await put(url, body: try HttpBody.json(value))
+    }
+}
+
+/// What the body throws, or its value, within the time given, if any is, on
+/// the clock that sleeps: the error once it has passed, the body cancelled.
+/// A value it gives all the same, as one ready just then, is not lost.
+fn within<T>(
+    _ time: Duration?, _ sleep: @escaping @Sendable async (Duration) throws -> (), _ error: (Duration) -> HttpError, _ body: async () throws(HttpError) -> T
+) async throws(HttpError) -> T {
+    guard let limit = time else {
+        return try await body()
+    }
+
+    let outcome = Mutex<Outcome<T, HttpError>?>(none)
+    var finished = false
+    unsafe {
+        finished = await withTaskGroup(of: Bool.self) { group in
+            group.spawn {
+                do {
+                    let value = try await body()
+                    outcome.withLock { $0 = .Ok(value) }
+                } catch {
+                    outcome.withLock { $0 = .Err(error) }
+                }
+
+                return true
+            }
+
+            group.spawn {
+                do {
+                    try await sleep(limit)
+                } catch {
+                    return false
+                }
+
+                return false
+            }
+
+            let first = await group.next()!
+            group.cancelAll()
+            return first
+        }
+    }
+
+    // The tasks have ended: only this one has the lock.
+    let ended = unsafe {
+        outcome.withLock { $0 }
+    }
+
+    match ended! {
+        case .Ok(let value) => {
+            return value
+        }
+        case .Err(let failure) => {
+            if finished {
+                throw failure
+            }
+
+            throw Task.isCancelled ? .Cancelled : error(limit)
+        }
+        default => {
+            throw .Cancelled
+        }
     }
 }

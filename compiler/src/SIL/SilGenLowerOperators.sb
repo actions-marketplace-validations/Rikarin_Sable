@@ -245,9 +245,10 @@ extension FunctionLowering {
 
         // A shift takes its amount as any integer (Binder.ResultTypeOf), and
         // the instruction as the shifted value's type: converted, an amount
-        // that does not fit traps, as one out of range does.
+        // that does not fit traps, as one out of range does, and without
+        // overflow checks too.
         if (op == "shl" || op == "shr") && left.type != right.type && SilBuiltins.find("convert_\(right.type)_\(left.type)") != none {
-            let amount = emit(BuiltinInst("convert_\(right.type)_\(left.type)", left.type, [right]))
+            let amount = checkedConversion(right, left.type)
             end(right)
             right = amount
         }
@@ -676,9 +677,9 @@ extension FunctionLowering {
                 lent = (place: place, kept: none, ends: false)
             } else if let given = borrow(matched.subject) {
                 if isOwned(given) {
-                    // One the match is given, kept in a slot of its own until it is done.
-                    let kept = newSlot(given.type)
-                    _ = emit(StoreInst(unhold(given), kept, .Assign))
+                    // One the match is given, kept in a slot of its own until
+                    // it is done, whichever way it is left (#2164).
+                    let kept = keptForLoop(unhold(given))
                     lent = (place: kept, kept: kept, ends: false)
                 } else {
                     lent = (place: given, kept: none, ends: !isParameter(given))
@@ -747,6 +748,7 @@ extension FunctionLowering {
             scopes.append([])
             let moved = (matched.subject as? BoundUnaryOperator)?.operatorKind == .Move
             var returned: LocalSymbol? = none
+            locateArm(arm)
             if let array = lent {
                 enterLendingArm(arm, array.place, body, nextArm, decision, index)
             } else {
@@ -784,15 +786,16 @@ extension FunctionLowering {
             // the next.
             let bound = scopes.removeLast()
             current = nextArm
+            locateArm(arm)
             subject = passOver(arm, returned, bound) ?? subject
         }
 
         jump(UnreachableInst())
         current = after
+        locate(matched.syntax)
         if let array = lent {
-            if let kept = array.kept, let keptType = kept.elementType as? ArrayType {
-                // Let go of as the match ends, not with the function.
-                _ = emit(StoreInst(emit(BuiltinInst("array_empty", keptType)), kept, .Assign))
+            if array.kept != none {
+                endLoopScope()
             } else if array.ends {
                 end(array.place)
             }
@@ -821,6 +824,12 @@ extension FunctionLowering {
         return matched.arms.allSatisfy({ arm in
             arm.isDefault || !arm.patterns.isEmpty && arm.patterns.allSatisfy({ $0 is BoundArrayPattern || $0 is BoundWildcardPattern })
         })
+    }
+
+    /// Before an arm is tested, or passed over: what does so is at its first
+    /// pattern, not at the last thing the arm before it did (#2056).
+    fn locateArm(_ arm: BoundMatchArm) {
+        locate((arm.isDefault ? none : arm.patterns.first?.syntax) ?? arm.syntax)
     }
 
     /// An arm of a match that 'asksElementsInPlace': each pattern tested
@@ -1369,14 +1378,14 @@ extension FunctionLowering {
 
         // What the catch's 'error' is, when it names it; otherwise whatever
         // the expression can throw.
-        var thrownType: SilType? = none
+        var thrownType: TypeSymbol? = none
         if let named = tryExpression.errorLocal {
-            thrownType = lowerType(named.type)
+            thrownType = named.type
         } else {
             thrownType = thrownBy(tryExpression.expression)
         }
 
-        guard let errorType = thrownType else {
+        guard let thrownHere = thrownType, let errorType = lowerType(thrownHere) else {
             return missing(tryExpression, "a 'try' whose error type has no SIL type")
         }
 
@@ -1406,7 +1415,7 @@ extension FunctionLowering {
             result = after.addArgument(resultType)
         }
 
-        handlers.append(LoweringHandler(block: handlerBlock, type: errorType, scopes: scopes.count, temporaries: temporaries.count))
+        handlers.append(LoweringHandler(block: handlerBlock, type: errorKind(thrownHere, errorType), scopes: scopes.count, temporaries: temporaries.count))
         let value = expression(tryExpression.expression)
         handlers.removeLast()
 
@@ -1475,7 +1484,7 @@ extension FunctionLowering {
 
     /// The error type of the throwing calls inside an expression: one's, or
     /// the union of theirs.
-    fn thrownBy(_ node: BoundNode) -> SilType? {
+    fn thrownBy(_ node: BoundNode) -> TypeSymbol? {
         var thrown: TypeSymbol[] = []
         collectThrown(node, &thrown)
         if thrown.isEmpty {
@@ -1483,10 +1492,10 @@ extension FunctionLowering {
         }
 
         if thrown.contains(where: { $0.equals(core.anyError) }) {
-            return lowerType(core.anyError)
+            return core.anyError
         }
 
-        return lowerType(StructuralUnionTypeSymbol.create(thrown))
+        return StructuralUnionTypeSymbol.create(thrown)
     }
 
     fn mayThrow(_ node: BoundNode) -> Bool {

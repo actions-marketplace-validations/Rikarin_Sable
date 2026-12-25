@@ -59,7 +59,8 @@ extension RequestContext {
     /// the clock: over HTTP/1.1 101 and the connection taken over, over
     /// HTTP/2 200 and the stream's bodies the WebSocket's bytes. The
     /// handler is given the WebSocket once the response is sent; once it
-    /// returns, the WebSocket is closed — with 1011 if it threw — and the
+    /// returns, the WebSocket is closed — with 1011 if it threw, which is
+    /// logged under "Sable.Web" — and the
     /// connection or the stream ended. A request that is not for a
     /// WebSocket is answered 426 (400 over HTTP/2), one whose `Origin` the
     /// options do not allow 403.
@@ -82,13 +83,14 @@ extension RequestContext {
             return HttpResponse(.forbidden, headers: headers)
         }
 
+        let failure = ResponseFailure(self)
         if request.method != .connect {
-            return request.upgrade { connection in
+            var response = request.upgrade { connection in
                 var socket: WebSocket? = none
                 do {
                     socket = try await .accept(
                         connection.head, reader: connection.reader, writer: connection.writer, subprotocols: options.subprotocols,
-                        compression: options.compression, maxMessageSize: options.maxMessageSize, headers: options.headers, ending: {
+                        compression: options.compression, maxMessageSize: options.maxMessageSize, headers: connection.headers, ending: {
                             // The WebSocket's alone by then, which is done with it.
                             unsafe {
                                 connection.close()
@@ -102,8 +104,12 @@ extension RequestContext {
                     return
                 }
 
-                await runWebSocket(socket!, options, clock, handle)
+                await runWebSocket(socket!, options, clock, failure, handle)
             }
+
+            // Middleware adds its own to them, as over HTTP/2.
+            response.headers = options.headers
+            return response
         }
 
         var bad = HttpHeaders()
@@ -121,9 +127,9 @@ extension RequestContext {
             }
         })
 
-        unsafe {
-            _ = Task.detached { await runWebSocket(socket, options, clock, handle) }
-        }
+        // Run by the application once its middleware are done: the handler may
+        // use the context, which is theirs until then.
+        setItem(AcceptedWebSocket.itemKey, AcceptedWebSocket({ await runWebSocket(socket, options, clock, failure, handle) }))
 
         var headers = agreed.headers
         headers.append(contentsOf: options.headers)
@@ -131,9 +137,21 @@ extension RequestContext {
     }
 }
 
+/// The WebSocket a request was accepted for over HTTP/2 or HTTP/3, whose
+/// handler is not run yet.
+struct AcceptedWebSocket: Sendable {
+    let run: @Sendable async () -> ()
+
+    init(_ run: @escaping @Sendable async () -> ()) {
+        self.run = run
+    }
+
+    static var itemKey: String => "Sable.Web.AcceptedWebSocket"
+}
+
 /// The handler run over the WebSocket, with its keep-alive beside it, and
 /// the WebSocket closed after.
-fn runWebSocket<C: Clock>(_ socket: WebSocket, _ options: WebSocketOptions, _ clock: C, _ handle: @Sendable async (WebSocket) throws -> ()) async {
+fn runWebSocket<C: Clock>(_ socket: WebSocket, _ options: WebSocketOptions, _ clock: C, _ failure: ResponseFailure, _ handle: @Sendable async (WebSocket) throws -> ()) async {
     socket.fragmentSize = options.fragmentSize
     var keeping: Task<()>? = none
     if let every = options.keepAliveInterval {
@@ -148,6 +166,8 @@ fn runWebSocket<C: Clock>(_ socket: WebSocket, _ options: WebSocketOptions, _ cl
         try await handle(socket)
     } catch {
         failed = true
+        // One whose connection was lost had its client go.
+        failure.log("a WebSocket's handler failed", error, isGone: socket.closeStatus == .abnormalClosure || Task.isCancelled)
     }
 
     if let task = keeping {

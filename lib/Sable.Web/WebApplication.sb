@@ -16,7 +16,8 @@ import Sable.Web.Server
 // added, each calling the next; the last runs the endpoint (its groups'
 // filters, its own, its handler), or answers 404, or 405 if another method
 // has the path. Each request has a scope of the application's services,
-// disposed of once it is answered.
+// disposed of once it is answered: the body of its response read to its end
+// or given up, and what took its connection over done.
 
 struct AppState {
     var middleware: (any Middleware)[] = []
@@ -65,15 +66,17 @@ final class AppCore: HttpServerHandler {
     }
 
     fn respond(_ request: HttpServerRequest) async -> HttpResponse {
-        guard let services = state.withLock({ $0.services }) else {
-            return await run(request, none)
+        let scope = state.withLock({ $0.services })?.openScope()
+        let context = RequestContext(request, services: scope)
+        let response = await run(request, context)
+        if !RequestScope.handOn(scope, response, context) {
+            await scope?.disposeAsync()
         }
 
-        return await services.withAsyncScope { scope in await self.run(request, scope) }
+        return response
     }
 
-    fn run(_ request: HttpServerRequest, _ scope: ServiceScope?) async -> HttpResponse {
-        let context = RequestContext(request, services: scope)
+    fn run(_ request: HttpServerRequest, _ context: RequestContext) async -> HttpResponse {
         var response = HttpResponse(.internalServerError)
         do {
             let router = try self.router()
@@ -97,6 +100,10 @@ final class AppCore: HttpServerHandler {
             response = try await next(context)
         } catch {
             response = AppCore.failure(error, context)
+            // What is no fault of the client's is the operator's to know.
+            if response.status == .internalServerError {
+                HttpServer.note(error, of: request, context.logger("Sable.Web"))
+            }
         }
 
         for field in context.responseHeaders {
@@ -125,23 +132,49 @@ final class AppCore: HttpServerHandler {
 
     /// What a request whose handling threw is answered: a binding's
     /// problem, the rules' of what was bound and broke them, 413 for a body
-    /// past its limit, 400 for one that is malformed, else 500 and nothing
-    /// of why.
+    /// past its limit, 400 for one that is malformed, 503 where a scheme
+    /// could not tell who is calling, else 500; and nothing of why, which
+    /// is logged. It is not to be kept (`no-store`), and has no field that
+    /// was said of the content it takes the place of.
     static fn failure(_ error: any Error, _ context: RequestContext) -> HttpResponse {
+        context.dropContentFields()
+        return context.unkept((try? AppCore.problem(error, context).response(in: context)) ?? HttpResponse(.internalServerError))
+    }
+
+    /// The answer to what an endpoint threw where the request is at fault: a
+    /// parameter that could not be bound or broke its rules, a body past
+    /// its limit or malformed, whoever read it. None for an error of the
+    /// handler's, and for a service that is not there.
+    static fn refusal(_ error: any Error, _ context: RequestContext) -> HttpResponse? {
+        if !context.request.isBodyTooLarge && !context.request.isBodyMalformed {
+            let binding = error as? BindingError
+            if !context.isBinding || binding == none && !(error is ValidationError) || (binding?.isOfService ?? false) {
+                return none
+            }
+        }
+
+        return failure(error, context)
+    }
+
+    /// The problem of the error, as `failure` answers it.
+    static fn problem(_ error: any Error, _ context: RequestContext) -> ProblemDetails {
         var problem = ProblemDetails.of(.internalServerError)
         if context.request.isBodyTooLarge {
             problem = .of(.contentTooLarge)
         } else if let binding = error as? BindingError {
-            problem = .of(binding.status, detail: binding.description())
+            // Of a service nothing is said: its type is the application's own.
+            problem = .of(binding.status, detail: binding.isOfService ? none : binding.description())
         } else if let unchecked = error as? EndpointError {
             problem.detail = unchecked.description()
         } else if let invalid = error as? ValidationError {
             problem = invalid.result.problemDetails(instance: context.request.path)
         } else if context.request.isBodyMalformed {
             problem = .of(.badRequest)
+        } else if case .Unavailable(_)? = error as? AuthenticationError {
+            problem = .of(.serviceUnavailable)
         }
 
-        return (try? problem.response(in: context)) ?? HttpResponse(.internalServerError)
+        return problem
     }
 }
 
@@ -189,6 +222,10 @@ public final class WebApplicationBuilder {
             var given = options
             if given.endpoints.isEmpty {
                 given.endpoints = try WebApplicationBuilder.endpoints(context.configuration.value("urls"))
+            }
+
+            if given.logger == none {
+                given.logger = context.logging.factory.logger("Sable.Web.Server")
             }
 
             let server = HttpServer(options: given, app: core, clock: context.clock)

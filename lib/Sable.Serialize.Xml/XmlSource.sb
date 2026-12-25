@@ -18,11 +18,9 @@ final class XmlSource {
     var nils: Int[] = []
 
     // For each depth: the element whose children were last looked for
-    // there, where those children start as far as they have been found,
-    // and whether that is all of them.
+    // there, and where those children start.
     var parents: Int[] = []
     var children: Int[][] = []
-    var complete: Bool[] = []
 
     // For each depth: the element last read there as a struct, map or
     // sequence, and the key or index it was found by, which a path names
@@ -255,46 +253,37 @@ final class XmlSource {
         return true
     }
 
-    // The first child element of the parent at 'depth' - 1 whose local
-    // name is the key, or -1; the children found are kept for the next
-    // key, as a struct's fields are asked for one after another.
+    // The last child element of the parent at 'depth' - 1 whose local name
+    // is the key, or -1; the children are kept for the next key, as a
+    // struct's fields are asked for one after another.
     fn find(_ key: String, in parent: Int, depth: Int) -> Int {
         while parents.count <= depth {
             parents.append(-1)
             children.append([])
-            complete.append(false)
         }
 
         if parents[depth] != parent {
             parents[depth] = parent
             children[depth].removeAll(keepingCapacity: true)
-            complete[depth] = false
+            var next = firstChild(parent)
+            while next >= 0 {
+                children[depth].append(next)
+                next = nextSibling(next)
+            }
         }
 
-        var i = 0
-        while true {
-            if i == children[depth].count {
-                if complete[depth] {
-                    return -1
-                }
-
-                let next = i == 0 ? firstChild(parent) : nextSibling(children[depth][i - 1])
-                if next < 0 {
-                    complete[depth] = true
-                    return -1
-                }
-
-                children[depth].append(next)
-            }
-
+        var i = children[depth].count - 1
+        while i >= 0 {
             let child = children[depth][i]
             let end = nameEnd(child)
             if equals(localStart(child, end), end, key, from: 0) {
                 return child
             }
 
-            i += 1
+            i -= 1
         }
+
+        return -1
     }
 
     // ---- Attributes ------------------------------------------------------
@@ -484,16 +473,14 @@ final class XmlSource {
         }
     }
 
-    // The text of the element at 'i', and of the elements in it where
-    // 'deep': each run, references replaced, and CDATA sections. A run of
-    // nothing but white space is left out where the element holds elements,
-    // as it is what sets them apart, and text where it does not.
-    fn text(_ i: Int, deep: Bool) -> String {
-        if !deep {
-            let (start, end) = plainText(i)
-            if start >= 0 {
-                return xmlString(bytes[start..<end])
-            }
+    // The text of the element at 'i', not that of the elements in it: each
+    // run, references replaced, and CDATA sections. A run of nothing but
+    // white space is left out where the element holds elements, as it is
+    // what sets them apart, and text where it does not.
+    fn text(_ i: Int) -> String {
+        let (start, stop) = plainText(i)
+        if start >= 0 {
+            return xmlString(bytes[start..<stop])
         }
 
         scratch.removeAll(keepingCapacity: true)
@@ -508,13 +495,13 @@ final class XmlSource {
         while true {
             let run = at
             at = markup(at)
-            if at > run && (depth == 0 || deep) && (isLeaf || !isWhite(run, at)) {
+            if at > run && depth == 0 && (isLeaf || !isWhite(run, at)) {
                 appendDecoded(run, at, attribute: false)
             }
 
             if bytes[at + 1] == 0x21 && bytes[at + 2] == 0x5B {
                 let close = xmlFind(bytes, at + 9, 0x5D, 0x5D, 0x3E)
-                if depth == 0 || deep {
+                if depth == 0 {
                     appendLines(at + 9, close)
                 }
 

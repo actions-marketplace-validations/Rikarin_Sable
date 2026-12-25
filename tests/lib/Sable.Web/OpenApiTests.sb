@@ -858,6 +858,55 @@ fn aRequestOfAnOperationIsSentAsTheDocumentSays() async throws {
     await expectThrows(HttpError.self) { _ = try await missing.send(with: TestServer(app).client()) }
 }
 
+// The path of another operation (#3803).
+@test(arguments: [("..", false), (".", false), ("...", true), ("a..b", true)])
+fn aRequestWhosePathWouldBeAnothersIsNotSent(_ value: String, _ isSent: Bool) async throws {
+    let app = WebApplication()
+    let seen = Mutex<String[]>([])
+    app.delete("/{*path}") { (context: RequestContext) in
+        seen.withLock { $0.append(context.request.path) }
+        return "deleted"
+    }
+
+    var request = OpenApiRequest(.delete, "/orders/{id}/items/{item}")
+    request.path("id", value)
+    request.path("item", "1")
+    let sent = request
+    if isSent {
+        _ = try await sent.send(with: TestServer(app).client())
+    } else {
+        let error = await expectThrows(HttpError.self) { _ = try await sent.send(with: TestServer(app).client()) }
+        expect(error?.description() == "the request cannot be sent: the path '/orders/\(value)/items/1' has a segment '\(value)'")
+    }
+
+    expect(seen.withLock { $0 } == (isSent ? ["/orders/\(value)/items/1"] : []))
+}
+
+// An empty value, or none at all, would make it the path of the list (#4626).
+@test(arguments: ["/users/{id}", "/users/{id}/items", "/users/u-{id}"])
+fn aRequestWhosePathHasAnEmptyValueIsNotSent(_ path: String) async throws {
+    let app = WebApplication()
+    let seen = Mutex<String[]>([])
+    app.delete("/{*path}") { (context: RequestContext) in
+        seen.withLock { $0.append(context.request.path) }
+        return "deleted"
+    }
+
+    var request = OpenApiRequest(.delete, path)
+    let missing = request
+    request.path("id", "")
+    let empty = request
+    for sent in [missing, empty] {
+        let error = await expectThrows(HttpError.self) { _ = try await sent.send(with: TestServer(app).client()) }
+        expect(error?.description() == "the request cannot be sent: the path '\(path)' has a parameter without a value")
+    }
+
+    request.path("id", "{7}")
+    let sent = request
+    _ = try await sent.send(with: TestServer(app).client())
+    expect(seen.withLock { $0 } == [path.replacing("{id}", with: "%7B7%7D")])
+}
+
 // ---- Controllers ---------------------------------------------------------------------
 
 @controller("api/[controller]")
@@ -902,4 +951,34 @@ fn controllersSayWhatTheirActionsBindAndReturn() throws {
     expect(at(document, "/api/pets/{id}", "put", "requestBody") == #"{"content":{"application/json":{"schema":{"type":"string"}}}}"#)
     expect(at(document, "/api/pets/{id}", "put", "parameters") == #"[{"name":"id","in":"path","required":true,"schema":{"type":"integer"}},{"name":"area","in":"query","required":true,"schema":{"type":"string"}}]"#)
     expect(at(document, "/api/pets/{id}", "put", "responses") == #"{"204":{"description":"No Content"}}"#)
+}
+
+@controller("described")
+struct DescribedController {
+    @get("arrays")
+    fn arrays(tags: String[]?, @query("n") numbers: Int[] = [1, 2]) -> Int {
+        return (tags?.count ?? 0) + numbers.count
+    }
+
+    @get("{id}")
+    @apiVersion("1.0")
+    fn one(id: Int) -> Int {
+        return id
+    }
+
+    @get("{key}")
+    @apiVersion("2.0")
+    fn two(key: String, page: Int?) -> String {
+        return "\(key) \(page ?? 0)"
+    }
+}
+
+@test
+fn aControllersArraysMayBeLeftOutAndVersionsNameThePathsParametersAlike() throws {
+    let app = WebApplication()
+    try app.mapActions(DescribedController.actions())
+    let document = try app.openApiDocument()
+    expect(at(document, "/described/arrays", "get", "parameters") == #"[{"name":"tags","in":"query","schema":{"type":"array","items":{"type":"string"}}},{"name":"n","in":"query","schema":{"type":"array","items":{"type":"integer"}}}]"#)
+    // Two actions of one operation: what the last says of a parameter stays.
+    expect(at(document, "/described/{id}", "get", "parameters") == #"[{"name":"id","in":"path","required":true,"schema":{"type":"string"}},{"name":"page","in":"query","schema":{"type":"integer"}}]"#)
 }

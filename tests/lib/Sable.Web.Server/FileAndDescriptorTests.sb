@@ -8,11 +8,14 @@ module FileAndDescriptorTests
 
 import ServerSupport
 import Sable.Concurrency
+import Sable.Diagnostics
 import Sable.Interop
 import Sable.IO
 import Sable.Net
 import Sable.Net.Http
 import Sable.Testing
+import Sable.Text
+import Sable.Time
 import Sable.Web.Server
 
 fn makeFile(_ count: Int) -> String {
@@ -95,4 +98,128 @@ fn systemdsSocketsAreNoneUnlessItGaveSome() async {
     endpoint.protocols = .http3Only
     let server = HttpServer(options: HttpServerOptions(endpoints: [endpoint])) { _ in text("") }
     expect((try? await server.start(cancellation: CancellationToken.never)) == none)
+}
+
+// A file's body closed before it was sent is cut off, and not said to be
+// whole: the client reads an error, and not an empty file (#3446 keeps its
+// file, so that a request's can be sent again).
+@test(arguments: [1000, 200000])
+fn aFilesBodyClosedBeforeItIsSentIsNotTakenForWhole(_ count: Int) async throws {
+    let path = makeFile(count)
+    let running = await start { _ in
+        let body = try HttpBody.file(path)
+        body.close()
+        return HttpResponse(.ok, body: body)
+    }
+
+    let connections = directHandler()
+    await expectThrows { try await HttpClient(connections).getBytes(running.base + "/") }
+    connections.closeConnections()
+    await running.stop()
+    try File.remove(path)
+}
+
+@test
+fn anEndpointOfAGivenUnixSocketIsServed() async throws {
+    try skip(if: Platform.os == "windows" || Platform.os == "wasi", "the system hands no socket down by descriptor")
+    let path = "/tmp/sable-web-given-\(Int.random(in: 0..<1 << 32))"
+    // Linux has two bytes of family, macOS one of length and one of family.
+    var name: U8[] = Platform.os == "macos" ? [U8(path.utf8Count + 3), 1] : [1, 0]
+    name.append(utf8: path)
+    name.append(0)
+    var descriptor = -1
+    unsafe {
+        let socket: (CInt, CInt, CInt) -> CInt = try! DynamicLibrary.program.function("socket")
+        let bind: (CInt, RawPtr<U8>, U32) -> CInt = try! DynamicLibrary.program.function("bind")
+        let listen: (CInt, CInt) -> CInt = try! DynamicLibrary.program.function("listen")
+        let fd = socket(1, 1, 0)
+        require(fd >= 0 && name.withPointer { bind(fd, $0, U32(name.count)) } == 0 && listen(fd, 16) == 0)
+        descriptor = Int(fd)
+    }
+
+    let running = await start(HttpServerOptions(endpoints: [ServerEndpoint(descriptor: descriptor)])) { request in text("given \(request.path)") }
+    let stream = try await UnixStream.connect(path)
+    try await stream.write("GET /unix HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".utf8Bytes())
+    let reader = Http1Reader(stream)
+    let head = try await reader.readResponseHead()
+    expect(try await reader.body(try Http1.responseFraming(head, method: .get)).text() == "given /unix")
+    stream.close()
+    await running.stop()
+    try File.remove(path)
+}
+
+@test
+fn aDescriptorOfNoListenerIsNotServed() async {
+    let server = HttpServer(options: HttpServerOptions(endpoints: [ServerEndpoint(descriptor: 0)])) { _ in text("") }
+    expect((try? await server.start(cancellation: CancellationToken.never)) == none)
+}
+
+// An accept that fails is tried again in a while, longer each time, and not
+// at once and for ever (#4772): here for a socket that does not
+// listen, put in the listener's place for a time.
+@test(timeout: .seconds(60))
+fn anAcceptThatFailsIsTriedAgainInAWhile() async throws {
+    try skip(if: Platform.os == "windows" || Platform.os == "wasi", "the system hands no socket down by descriptor")
+    var (descriptor, kept) = (-1, -1)
+    unsafe {
+        let socket: (CInt, CInt, CInt) -> CInt = try! DynamicLibrary.program.function("socket")
+        let listen: (CInt, CInt) -> CInt = try! DynamicLibrary.program.function("listen")
+        let dup: (CInt) -> CInt = try! DynamicLibrary.program.function("dup")
+        let fd = socket(2, 1, 0)
+        require(fd >= 0 && listen(fd, 16) == 0)
+        descriptor = Int(fd)
+        kept = Int(dup(fd))
+    }
+
+    let clock = TestClock<Instant>()
+    let sink = InMemoryLogSink()
+    var options = HttpServerOptions(endpoints: [ServerEndpoint(descriptor: descriptor)])
+    options.logger = Logger("server", sinks: [sink])
+    let server = HttpServer(options: options, app: ClosureHandler({ request in text("back") }), clock: clock)
+    try await server.start(cancellation: .never)
+    unsafe {
+        let socket: (CInt, CInt, CInt) -> CInt = try! DynamicLibrary.program.function("socket")
+        let dup2: (CInt, CInt) -> CInt = try! DynamicLibrary.program.function("dup2")
+        let close: (CInt) -> CInt = try! DynamicLibrary.program.function("close")
+        let deaf = socket(2, 1, 0)
+        require(deaf >= 0 && dup2(deaf, CInt(descriptor)) >= 0 && close(deaf) == 0)
+    }
+
+    let source = CancellationTokenSource()
+    let token = source.token
+    let running = Task.spawn { try! await server.run(cancellation: token) }
+    // The heartbeat's second, and the accept's pause: 5 ms and twice as long
+    // each time, to a second.
+    var waited = 5
+    while waited < 2000 {
+        try await clock.waitForSleepers(2)
+        let before = clock.now()
+        let next = clock.nextDeadline!.durationSince(before)
+        expect(next <= .milliseconds(waited < 1000 ? waited : 1000))
+        if waited == 5 {
+            expect(next == .milliseconds(5))
+        }
+
+        await clock.advance(by: .milliseconds(waited < 1000 ? waited : 1000))
+        waited *= 2
+    }
+
+    try await clock.waitForSleepers(2)
+    expect(sink.records.count == 1 && sink.records[0].message == "a connection could not be accepted")
+    unsafe {
+        let dup2: (CInt, CInt) -> CInt = try! DynamicLibrary.program.function("dup2")
+        let close: (CInt) -> CInt = try! DynamicLibrary.program.function("close")
+        require(dup2(CInt(kept), CInt(descriptor)) >= 0 && close(CInt(kept)) == 0)
+    }
+
+    // Connected before the server asks again, so that the connection is there
+    // to be taken: macOS forgets who waits for a descriptor that is replaced,
+    // and would not say that one came later.
+    let raw = await RawClient.connect(server.ports[0])
+    await clock.advance(by: .seconds(1))
+    await raw.send("GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+    expect(await raw.response()?.1 == "back")
+    raw.close()
+    source.cancel()
+    await running.value
 }

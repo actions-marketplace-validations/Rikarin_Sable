@@ -769,8 +769,8 @@ fn sequencesAreRecordsWithoutNames() throws {
 @test
 fn valuesAloneAreRecordsOfOneField() throws {
     let values = ["a", "b,c"]
-    expect(try Csv.encode(values) == "a\r\n\"b,c\"\r\n")
-    expect(try Csv.encode(7) == "7\r\n")
+    expect(try Csv.encode(values, dialect: noHeader) == "a\r\n\"b,c\"\r\n")
+    expect(try Csv.encode(7, dialect: noHeader) == "7\r\n")
     expect(try Csv.encode(parts[0], dialect: CsvDialect(terminator: "\n")) == "sku,qty,price,size,fragile,note\nA-1,3,2.5,Small,false,\n")
     expect(try Csv.decode(String[][].self, from: "a\nb\n", dialect: noHeader) == [["a"], ["b"]])
 }
@@ -1429,4 +1429,405 @@ fn aRecordReadAgainAtTheEndHasItsFields(_ text: String) async throws {
     }
 
     expect(records == expected)
+}
+
+// ---- What a peer can make a streaming reader keep ----------------------------------
+
+@test(arguments: ["\n\n\n\n", "\r\n\r\n", "\r\r\r\r", "#a, \"ž\n", "# no line break "])
+fn aRecordAfterMuchThatIsSkippedIsWhereItIs(_ piece: String) throws {
+    var chunk: U8[] = []
+    chunk.append(utf8: piece.repeated(100))
+    var reader = CsvReader.streaming(dialect: CsvDialect(hasHeader: false, comment: 0x23))
+    reader.append(chunk)
+    expect(!(try reader.next()))
+    for _ in 0..<100 {
+        reader.append(chunk)
+        expect(!(try reader.next()) && !reader.isAtEnd)
+    }
+
+    // The next record is where it is in the whole text, and so is its error.
+    reader.append([0x0A, 0x61, 0x0A, 0x22, 0x62, 0x22, 0x63, 0x0A])
+    expect(try reader.next() && reader.record == ["a"])
+    let text = piece.repeated(10100) + "\na\n\"b\"c\n"
+    var whole = CsvReader(text, dialect: CsvDialect(hasHeader: false, comment: 0x23))
+    expect(try whole.next() && "\(reader.position)" == "\(whole.position)")
+    let error = expectThrows(CsvError.self) { _ = try reader.next() }
+    let other = expectThrows(CsvError.self) { _ = try whole.next() }
+    expect(error?.description() == other?.description())
+}
+
+/// The record last read, which of its fields are quoted, and where it is.
+fn reading(_ reader: CsvReader) -> String {
+    return "\(reader.record) \((0..<reader.count).map({ reader.isQuoted($0) })) \(reader.position)"
+}
+
+/// Each record the reader reads, with where it is, and the error it ends
+/// with, or "". It is given the bytes `size` at a time, or all, for 0.
+fn readings(_ text: String, _ dialect: CsvDialect, _ size: Int) -> (String[], String) {
+    var bytes: U8[] = []
+    bytes.append(utf8: text)
+    var reader = size == 0 ? CsvReader(text, dialect: dialect) : .streaming(dialect: dialect)
+    var found: String[] = []
+    var at = 0
+    do {
+        while size > 0 && at < bytes.count {
+            let end = (at + size).min(bytes.count)
+            reader.append(bytes[at..<end])
+            at = end
+            while try reader.next() {
+                found.append(reading(reader))
+            }
+        }
+
+        if size > 0 {
+            reader.finish()
+        }
+
+        while try reader.next() {
+            found.append(reading(reader))
+        }
+    } catch {
+        return (found, error.description())
+    }
+
+    return (found, "")
+}
+
+@test
+fn positionsAreTheSameHoweverTheBytesAreCut() {
+    let text = "\r\n\r\r\n# x\r\n#\r\r\n\na,b\r\n# y\r\n\r\n\"c\r\nd\",e\r\"f\"g\r\n"
+    let dialect = CsvDialect(hasHeader: false, comment: 0x23)
+    let (places, error) = readings(text, dialect, 0)
+    expect(places.count == 2 && error.hasPrefix("line 13, column 4: "), "\(places) \(error)")
+    for size in 1...text.utf8Count {
+        let (found, thrown) = readings(text, dialect, size)
+        expect(found == places && thrown == error, "\(size) bytes at a time: \(found) \(thrown)")
+    }
+}
+
+// A record goes on from where its bytes ended, in whatever part of a field
+// that was (#3708).
+@test(arguments: [
+    "a,,b\n,\n\"\",\"\"\"\"\n", "\"a\"\"b\",\"c\nd\"\r\n \"e\" , f g \r\r\n",
+    "  a\t ,\t\"b, \\\"c\\\\\" \n x ,y", "a\\,\"b\\\"\n,\"c\"\n", "\"a", "\"a\\", "a\"b\",\"c\"d\n", "\"ž\",ž\r", "\"a\" ", "a, ",
+])
+fn aRecordCutAnywhereIsReadTheSame(_ text: String) {
+    for dialect in [
+        CsvDialect(hasHeader: false, flexible: true),
+        CsvDialect(hasHeader: false, trim: true, flexible: true),
+        CsvDialect(escape: 0x5C, hasHeader: false, flexible: true),
+        CsvDialect(escape: 0x5C, hasHeader: false, trim: true, flexible: true),
+        CsvDialect(quote: none, hasHeader: false, flexible: true),
+    ] {
+        // After another record too, so that what is kept is moved.
+        for before in ["", "1,2,3\n"] {
+            let whole = readings(before + text, dialect, 0)
+            for size in 1...(before + text).utf8Count {
+                let cut = readings(before + text, dialect, size)
+                expect(cut.0 == whole.0 && cut.1 == whole.1, "\(text), \(size) at a time: \(cut), and whole \(whole)")
+            }
+        }
+    }
+}
+
+@test
+fn aRecordLongerThanTheMaximumIsAnError() throws {
+    let dialect = CsvDialect(hasHeader: false, flexible: true, maximumRecordBytes: 10)
+
+    // "12345678\r\n" is ten bytes; of one more it is an error.
+    for text in ["12345678\r\n", "\"1234567\"\n", "1,3,5,7,9\n"] {
+        for size in 1...20 {
+            expect(readings("a\n" + text + "b\n", dialect, size).1 == "")
+            let (found, error) = readings("a\n\n1" + text + "b\n", dialect, size)
+            expect(found.count == 1 && error == "line 3, column 1: a record of more than 10 bytes", "\(text), \(size) at a time: \(found) \(error)")
+        }
+    }
+
+    // A quote nobody closes; and each time it is asked again.
+    var reader = CsvReader.streaming(dialect: dialect)
+    reader.append([0x61, 0x0A, 0x22])
+    expect(try reader.next() && !reader.next())
+    var errors = 0
+    for _ in 0..<20 {
+        reader.append([0x0A])
+        do {
+            expect(!(try reader.next()))
+        } catch {
+            expect(error.description() == "line 2, column 1: a record of more than 10 bytes")
+            expect(reader.count == 0)
+            errors += 1
+        }
+    }
+
+    expect(errors == 11)
+
+    // From a source, and never of a text that is all there.
+    var endless: U8[] = []
+    endless.append(utf8: "\"" + "a".repeated(100))
+    var source = MemoryStream(endless)
+    var pulled = CsvReader.streaming(dialect: dialect)
+    let error = expectThrows(CsvError.self) { _ = try pulled.next(from: &source, upTo: 4) }
+    expect(error?.description() == "line 1, column 1: a record of more than 10 bytes")
+    expect(try Csv.parse("a,1234567890123\n", dialect: dialect) == [["a", "1234567890123"]])
+}
+
+@derive(Serializable)
+struct NamedTwice {
+    var id: Int
+    var role: String
+}
+
+// A check that reads a record one way and a use that reads it another see
+// the same: the last field of the name.
+@test
+fn aNameTheHeaderGivesTwiceIsTheLastHoweverItIsRead() throws {
+    let text = "id,role,role\n1,user,admin\n"
+    let read = try Csv.decode(NamedTwice[].self, from: text)
+    let map = try Csv.decode([String: String][].self, from: text)
+    expect(read[0].role == "admin" && map[0]["role"] == "admin")
+    var reader = CsvReader(text)
+    expect(try reader.next())
+    expect(reader.field(named: "role") == "admin" && reader.index(of: "role") == 2 && reader.index(of: "x") == none)
+
+    // The last the record has.
+    let short = "id,role,role\n1,user\n"
+    let dialect = CsvDialect(flexible: true)
+    expect(try Csv.decode(NamedTwice[].self, from: short, dialect: dialect)[0].role == "user")
+    expect(try Csv.decode([String: String][].self, from: short, dialect: dialect)[0]["role"] == "user")
+    reader = CsvReader(short, dialect: dialect)
+    expect(try reader.next() && reader.field(named: "role") == "user")
+}
+
+/// A byte at a time, as a slow pipe may give them. The rest of the first
+/// room it is given it marks, to see whether what comes after is the same.
+struct ByteAtATime: Reader {
+    let bytes: U8[]
+    var at: Int = 0
+    var cleared: Int = 0
+
+    init(_ text: String) {
+        bytes = text.utf8Bytes()
+    }
+
+    mutating fn read(into buffer: inout U8[:]) throws(IoError) -> Int {
+        if at == 0 {
+            for i in 0..<buffer.count {
+                buffer[i] = 0x7F
+            }
+        } else if buffer[64] != 0x7F {
+            cleared += 1
+        }
+
+        if at == bytes.count {
+            return 0
+        }
+
+        buffer[0] = bytes[at]
+        at += 1
+        return 1
+    }
+}
+
+@test
+fn theRoomForWhatIsReadIsMadeOnceAndNotCleared() throws {
+    let line = "1,\"a b\",3\n"
+    var source = ByteAtATime(line.repeated(200))
+    var reader = CsvReader.streaming(dialect: noHeader)
+    for _ in 0..<20 {
+        require(try reader.next(from: &source))
+    }
+
+    var records = 0
+    let made = allocations(during: () => {
+        while (try? reader.next(from: &source)) == true {
+            records += 1
+        }
+    })
+
+    expect(records == 180 && made == 0, "\(records) records, \(made) allocations")
+    expect(source.cleared == 0, "the room was cleared \(source.cleared) times")
+}
+
+// ---- What a dialect's parts do to one another ----------------------------------------
+
+@test(arguments: [("\t", " "), (" ", "\t")])
+fn theDelimiterIsNotTrimmed(_ delimiter: String, _ space: String) throws {
+    let dialect = CsvDialect(delimiter: delimiter.utf8[0], hasHeader: false, trim: true, flexible: true)
+    let d = delimiter
+    let text = "a\(d)\(d)b\n\(d)c\(d)\n\(space)d\(space)\(d)\(space)\(d)\(space)\"e\"\(space)\(d)\"f\"\(d)\(d)\(space)\n\(d)"
+    let records = [["a", "", "b"], ["", "c", ""], ["d", "", "e", "f", "", ""], ["", ""]]
+    expect(try Csv.parse(text, dialect: dialect) == records)
+    for size in 1...text.utf8Count {
+        expect(try readInPieces(text, size, dialect) == records, "\(size) bytes at a time")
+    }
+
+    expect(try Csv.parse(Csv.write(records, dialect: dialect), dialect: dialect) == records)
+}
+
+// ---- After an error ----------------------------------------------------------------
+
+/// Every record and every error of the bytes, given that many at a time, or
+/// all at once for 0.
+fn recordsAndErrors(_ bytes: U8[], _ dialect: CsvDialect, _ size: Int) -> String[] {
+    var reader = size == 0 ? CsvReader(bytes: bytes, dialect: dialect) : .streaming(dialect: dialect)
+    var found: String[] = []
+    var at = 0
+    // Bounded, for a reader that does not get past an error.
+    for _ in 0..<(bytes.count * 3 + 10) {
+        do {
+            if try reader.next() {
+                found.append("\(reader.record) \(reader.position)")
+            } else if reader.isAtEnd {
+                return found
+            } else if at < bytes.count {
+                let end = (at + size).min(bytes.count)
+                reader.append(bytes[at..<end])
+                at = end
+            } else {
+                reader.finish()
+            }
+        } catch {
+            found.append(error.description())
+        }
+    }
+
+    found.append("no end")
+    return found
+}
+
+@test(arguments: [
+    // Something after a closing quote, in a record of two lines too.
+    ("a,b\nc,\"d\"x\ne,f\n", ["a b", "line 2, column 6", "e f"]),
+    ("a\r\n\"b\r\nc\"x,\"d\r\n\r\ne\r\n", ["a", "line 3, column 3", "e"]),
+    ("a\n\"b\"x\r\"c\"y\r\nd", ["a", "line 2, column 4", "line 3, column 4", "d"]),
+    ("a\n\"b\"x", ["a", "line 2, column 4"]),
+    // A quote that is not closed: the lines after its own are records.
+    ("a\nb,\"c\nd,e\n", ["a", "line 2, column 3", "d e"]),
+    ("a\n\"b", ["a", "line 2, column 1"]),
+    ("a\n\"b\\", ["a", "line 2, column 3"]),
+    // No UTF-8, for each 0xFF that '~' is here.
+    ("a\n~,b\nc\n", ["a", "line 2, column 1", "c"]),
+    ("a\n\"b\n~\",x\r\nc\n~", ["a", "line 3, column 1", "c", "line 5, column 1"]),
+] as (String, String[])[])
+fn theRecordsAroundABrokenOneAreRead(_ text: String, _ expected: String[]) {
+    let bytes = text.utf8Bytes().map({ $0 == 0x7E ? 0xFF as U8 : $0 })
+    let dialect = CsvDialect(escape: 0x5C, hasHeader: false, flexible: true)
+    let whole = recordsAndErrors(bytes, dialect, 0)
+    require(whole.count == expected.count, "\(whole)")
+    for i in 0..<whole.count {
+        let isError = expected[i].hasPrefix("line ")
+        let start = isError ? expected[i] + ": " : "\(expected[i].split(" ").map({ String($0) }))"
+        expect(whole[i].hasPrefix(start), "\(whole)")
+    }
+
+    for size in 1...bytes.count {
+        expect(recordsAndErrors(bytes, dialect, size) == whole, "\(size) bytes at a time")
+    }
+}
+
+// ---- Records without names -----------------------------------------------------------
+
+@test
+fn recordsWithoutNamesAreNotWrittenUnderAHeader() throws {
+    let rows = [["a", "b"], ["c", "d"], ["e", "f"]]
+    for error in [encoded(rows), encoded([1, 2]), encoded(7)] {
+        expect(error.hasPrefix("$: ") && error.contains("hasHeader: false"), error)
+    }
+
+    let text = try Csv.encode(rows, dialect: noHeader)
+    expect(text == "a,b\r\nc,d\r\ne,f\r\n")
+    expect(try Csv.decode(String[][].self, from: text, dialect: noHeader) == rows)
+
+    // No record is none to lose.
+    let empty: String[][] = []
+    expect(try Csv.encode(empty) == "" && Csv.decode(String[][].self, from: "") == empty)
+}
+
+// ---- Blank lines ---------------------------------------------------------------------
+
+@test
+fn emptyValuesOfOneColumnComeBack() throws {
+    let records = [["name"], ["a"], [""], ["b"], [""], [""]]
+    let unquoted = CsvDialect(hasHeader: false, skipsBlankLines: false, quoting: .Never)
+    let quoted = CsvDialect(skipsBlankLines: false, terminator: "\r")
+    for dialect in [.tsv(), unquoted, quoted] as CsvDialect[] {
+        let text = Csv.write(records, dialect: dialect)
+        expect(try !text.contains("\"") && Csv.parse(text, dialect: dialect) == records, text)
+        for size in 1...text.utf8Count {
+            var plain = dialect
+            plain.hasHeader = false
+            expect(try readInPieces(text, size, plain) == records, "\(size) bytes at a time")
+        }
+    }
+
+    // Read by one that skips them, it is quoted.
+    expect(Csv.write([["a"], [""]]) == "a\r\n\"\"\r\n")
+}
+
+@test(arguments: [
+    ("", "[]"),
+    ("\n", "[[\"\"]]"),
+    ("\r\n\r\r\na", "[[\"\"], [\"\"], [\"\"], [\"a\"]]"),
+    ("a\n", "[[\"a\"]]"),
+    ("a\r\n\r\n", "[[\"a\"], [\"\"]]"),
+    // A comment's line, or the rest of a broken record's, is no blank one.
+    ("#x\r\na\r\n#y\r\n\r\nb", "[[\"a\"], [\"\"], [\"b\"]]"),
+])
+fn aBlankLineIsARecordWhereTheDialectSaysSo(_ text: String, _ records: String) throws {
+    let dialect = CsvDialect(hasHeader: false, comment: 0x23, skipsBlankLines: false)
+    expect(read(text, dialect) == records)
+    for size in 1...(text.utf8Count + 1) {
+        expect("\(try readInPieces(text, size, dialect))" == records, "\(size) bytes at a time")
+    }
+}
+
+@test
+fn theLineOfAnErrorIsPassedOverWithItsLineBreak() {
+    let dialect = CsvDialect(hasHeader: false, skipsBlankLines: false)
+    let bytes = "\"a\"x\r\n\r\nb\r\n".utf8Bytes()
+    for size in 0...bytes.count {
+        let found = recordsAndErrors(bytes, dialect, size)
+        require(found.count == 3)
+        expect(found[1].hasPrefix("[\"\"]") && found[2].hasPrefix("[\"b\"]"), "\(found)")
+    }
+}
+
+// ---- Dialects that cannot work -------------------------------------------------------
+
+@test(arguments: [
+    (CsvDialect(delimiter: 0xA7), "is not ASCII"),
+    (CsvDialect(comment: 0x80), "is not ASCII"),
+    (CsvDialect(delimiter: 0x0A), "is a line break"),
+    (CsvDialect(quote: 0x0D), "is a line break"),
+    (CsvDialect(escape: 0x0A), "is a line break"),
+    (CsvDialect(comment: 0x0D), "is a line break"),
+    (CsvDialect(delimiter: 0x22), "delimiter is its quote"),
+    (CsvDialect(delimiter: 0x5C, escape: 0x5C), "delimiter is its quote"),
+    (CsvDialect(delimiter: 0x23, comment: 0x23), "delimiter is its quote"),
+    (CsvDialect(comment: 0x22), "quote is its comment"),
+    (CsvDialect(terminator: ";"), "terminator is not a line break"),
+    (CsvDialect(terminator: ""), "terminator is not a line break"),
+    (CsvDialect(terminator: "\n\n"), "terminator is not a line break"),
+])
+fn aDialectThatCannotWorkIsRefused(_ dialect: CsvDialect, _ reason: String) {
+    expectPanic(reason) {
+        _ = CsvReader("a", dialect: dialect)
+    }
+
+    expectPanic(reason) {
+        _ = CsvReader.streaming(dialect: dialect)
+    }
+
+    expectPanic(reason) {
+        _ = CsvWriter(dialect: dialect)
+    }
+}
+
+@test
+fn aFieldThatHoldsATerminatorIsQuoted() throws {
+    let records = [["a\rb", "c\nd"], ["\r\n", "e"]]
+    for terminator in ["\r\n", "\n", "\r"] {
+        let dialect = CsvDialect(hasHeader: false, terminator: terminator)
+        expect(try Csv.parse(Csv.write(records, dialect: dialect), dialect: dialect) == records)
+    }
 }

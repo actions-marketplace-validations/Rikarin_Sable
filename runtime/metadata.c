@@ -326,6 +326,13 @@ static bool conforms_by_name(const SableTypeMetadata *type, const char *name, si
 
     memcpy(buffer, name, length);
     buffer[length] = 0;
+
+    // What a type is made of says it, and no record.
+    if (((type->flags & SABLE_TYPE_SENDABLE) != 0 && strcmp(buffer, "Sable.Core.Sendable") == 0)
+        || ((type->flags & SABLE_TYPE_PLAIN) != 0 && strcmp(buffer, "Sable.Core.PlainData") == 0)) {
+        return true;
+    }
+
     SableProtocol protocol;
     sable_set_ref(&protocol.name, buffer);
     return type_conforms(type, &protocol);
@@ -997,6 +1004,17 @@ void sable_opened_copyable(const SableTypeMetadata *type) {
     }
 }
 
+// Code that asks its type to be Sendable or PlainData, the flag that says it:
+// neither has a table a call could ask the registry for.
+void sable_opened_meets(const SableTypeMetadata *type, int64_t flag) {
+    if ((type->flags & flag) == 0) {
+        char message[512];
+        snprintf(message, sizeof message, "'%s' does not conform to 'Sable.Core.%s'", type_name_of(type) == NULL ? "?" : type_name_of(type),
+                 flag == SABLE_TYPE_PLAIN ? "PlainData" : "Sendable");
+        trap_here(message);
+    }
+}
+
 // Where such a call's result of the opened type is written: a buffer the
 // metadata sizes, all zeros, let go by sable_opaque_box or, when the call
 // throws, sable_opaque_free.
@@ -1470,6 +1488,7 @@ typedef struct SableShapeConformance {
 // to code with — its vtable's slots, its superclass's accessor — is absolute.
 typedef struct SableAggregateShape {
     int64_t kind;              // SABLE_KIND_OPTIONAL, _ENUM, _UNION or _STRUCT
+    int64_t flags;             // SABLE_TYPE_SENDABLE, of an instance whose type arguments are
     int64_t part_count;        // its cases or fields
     SableRef part_names;       // SableRef[]: each case's or field's name, a const char *
     SableRef name;             // const char *: a generic type's, without its arguments: 'Sable.Core.Outcome'
@@ -1922,6 +1941,10 @@ static void lay_out_enum(SableAggregateInstance *made) {
         unit = 1;
     }
 
+    // The area is aligned to 16 at most, whatever a payload is (a
+    // SIMD<F32, 8>'s 32), as the compiler lays it out (TypeLayout.area).
+    unit = unit > 16 ? 16 : unit;
+
     int64_t count = (size + unit - 1) / unit;
     made->payload_offset = round_up(made->tag_bytes, unit);
     int64_t align = unit > made->tag_bytes ? unit : made->tag_bytes;
@@ -2020,6 +2043,17 @@ static void refuse_boxed_union(const SableAggregateInstance *made) {
     }
 }
 
+// SABLE_TYPE_SENDABLE where each of these types (null for none) has it.
+static int64_t all_sendable(const SableTypeMetadata *const *types, int64_t count) {
+    for (int64_t i = 0; i < count; i++) {
+        if (types[i] != NULL && (types[i]->flags & SABLE_TYPE_SENDABLE) == 0) {
+            return 0;
+        }
+    }
+
+    return SABLE_TYPE_SENDABLE;
+}
+
 static SableAggregateInstance *aggregate_make(const SableAggregateShape *shape, int64_t count, const SableTypeMetadata *const *parts) {
     SableAggregateInstance *made = calloc(1, sizeof *made);
     const SableTypeMetadata **kept = calloc((size_t)(count > 0 ? count : 1), sizeof *kept);
@@ -2041,6 +2075,7 @@ static SableAggregateInstance *aggregate_make(const SableAggregateShape *shape, 
     made->type.field_count = part_count;
     sable_set_ref(&made->type.fields, fields);
     made->type.flags = SABLE_TYPE_FIELDS | SABLE_TYPE_FIELD_TYPES;
+    made->type.flags |= shape == NULL || optional ? all_sendable(parts, part_count) : shape->flags & all_sendable(parts + part_count, shape->argument_count);
     if (enumeration) {
         lay_out_enum(made);
     } else {
@@ -2199,7 +2234,7 @@ static const SableTypeMetadata *structural_union_made(const SableTypeMetadata *c
     free(names);
     sable_set_ref(&shape->name, name);
     SableAggregateInstance *instance = aggregate_make(shape, count, kept);
-    instance->type.flags |= SABLE_TYPE_STRUCTURAL;
+    instance->type.flags |= SABLE_TYPE_STRUCTURAL | all_sendable(kept, count);
     instance->type.argument_count = count;
     sable_set_ref(&instance->type.arguments, sable_ref_array((const void *const *)kept, instance->type.argument_count));
     made->count = count;
@@ -2775,7 +2810,9 @@ static const SableClassInstance *class_instance_of(const void *object) {
 static void class_destroy(void *object) {
     const SableClassInstance *instance = class_instance_of(object);
     if (instance->deinit != NULL && (__atomic_load_n(&((SableObject *)object)->flags, __ATOMIC_RELAXED) & SABLE_UNMADE) == 0) {
+        int64_t scope = sable_deinit_begin();
         instance->deinit(object);
+        sable_deinit_end(scope);
     }
 
     for (int64_t i = instance->shape->part_count - 1; i >= 0; i--) {
@@ -2891,7 +2928,7 @@ static SableClassInstance *class_make(const SableAggregateShape *shape, const Sa
     type->field_count = field_count;
     sable_set_ref(&type->fields, fields);
     type->size = type->alignment = type->stride = (int64_t)sizeof(void *);
-    type->flags = SABLE_TYPE_NULLABLE | SABLE_TYPE_FIELDS | SABLE_TYPE_FIELD_TYPES;
+    type->flags = SABLE_TYPE_NULLABLE | SABLE_TYPE_FIELDS | SABLE_TYPE_FIELD_TYPES | (shape->flags & all_sendable(kept + field_count, shape->argument_count));
     type->witnesses = &sable_reference_witnesses;
     type->argument_count = shape->argument_count;
     sable_set_ref(&type->arguments, sable_ref_array((const void *const *)(kept + field_count), type->argument_count));

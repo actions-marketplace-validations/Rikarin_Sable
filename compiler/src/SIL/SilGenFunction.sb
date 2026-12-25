@@ -208,7 +208,11 @@ struct LoweringFallthrough {
 /// temporaries were open there.
 struct LoweringHandler {
     let block: SilBlock
+
+    /// The error's type as its metadata has it (SilGen.metadataType): the
+    /// block's argument is of what that is stored as.
     let type: SilType
+
     let scopes: Int
     let temporaries: Int
 }
@@ -299,6 +303,10 @@ final class FunctionLowering {
     /// itself, which needs none.
     var heldRegions: AllocStackInst[] = []
     var wholeValue: BoundExpression? = none
+
+    /// The slot 'copied' made last, for referenceArgument to tell an argument
+    /// that is one from a place that was there.
+    var copiedSlot: AllocStackInst? = none
 
     /// The slots a call compiled once writes its result in with closures in
     /// the generic convention, converted when it is taken out (#867).
@@ -468,6 +476,10 @@ final class FunctionLowering {
     // ---- SilGen.Opening.cs -------------------------------------------------
 
     var openingCall: BoundCall? = none
+
+    /// The cast of a 'T' this instance makes an optional being lowered as
+    /// that optional's: one of a type parameter still (convertsAsWritten).
+    var genericCast: SyntaxNode? = none
 
     /// Calls built of one that is checked for overlapping accesses already.
     var checkedCalls = Set<BoundExpression>()

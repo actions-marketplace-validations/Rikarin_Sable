@@ -3194,3 +3194,471 @@ fn main() {
 //=== a-type-that-cannot-be-copied-opened-where-values-are-traps-optimised
 //@ source: a-type-that-cannot-be-copied-opened-where-values-are-traps
 //@ run: run -O2
+//=== a-value-of-a-type-known-only-at-run-time-is-cast-as-the-type-it-is
+//@ run: run -O0
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// (#2203) A cast between two types known only as the program runs gives what
+// the function specialised for them gives: of a subclass, of an optional, of
+// an existential, and of a type that is no such thing.
+module Test
+
+protocol Make { static fn make() -> Self }
+
+protocol Named { fn name() -> String }
+
+class Animal: Named {
+    let label: String
+    required init() { label = "a" + "b" }
+    fn name() -> String => "animal \(label)"
+    static fn make() -> Self => Self()
+}
+
+extension Animal: Make { }
+
+class Dog: Animal {
+    required init() { super.init() }
+    override fn name() -> String => "dog \(label)"
+}
+
+struct Point {
+    let x: Int
+    let text: String
+}
+
+extension Point: Make, Named {
+    static fn make() -> Point => Point(x: 1, text: "p" + "q")
+    fn name() -> String => "point \(text)"
+}
+
+extension Int: Make { static fn make() -> Int => 7 }
+
+extension String: Make { static fn make() -> String => "s" + "t" }
+
+extension Optional: Make where Wrapped: Make { static fn make() -> Wrapped? => Wrapped.make() }
+
+extension<Element: Make> Element[]: Make { static fn make() -> Element[] => [Element.make(), Element.make()] }
+
+fn asked<T: Make, U>(_ t: T.Type, _ u: U.Type) -> String {
+    let v = T.make()
+    var all = ""
+    if let r = v as? U { all += "U \(r) " } else { all += "- " }
+    if let r = v as? U? { all += "U? \(r == none ? "none" : "some") " } else { all += "- " }
+    if let r = v as? U[] { all += "U[] \(r.count) " } else { all += "- " }
+    if let r = v as? (U, U) { all += "(U, U)" } else { all += "-" }
+    return all
+}
+
+fn forced<T: Make, U>(_ t: T.Type, _ u: U.Type) -> String {
+    let v = T.make()
+    let r = v as! U
+    let again = T.make() as! U?
+    return "\(r) \(again == none ? "none" : "some")"
+}
+
+fn forcedMany<T: Make, U>(_ t: T.Type, _ u: U.Type) -> Int {
+    let v = T.make()
+    return (v as! U[]).count
+}
+
+fn main() {
+    let types: [String: Type] = [
+        "Animal": Animal.self, "Dog": Dog.self, "Point": Point.self, "Int": Int.self, "String": String.self,
+        "Int?": Int?.self, "Dog?": Dog?.self, "Int[]": Int[].self, "Int[]?": Int[]?.self, "any Named": (any Named).self, "any Any": (any Any).self
+    ]
+    fn t(_ name: String) -> Type => types[name]!
+
+    print(asked(Dog.self, Animal.self))
+    print(asked(t("Dog"), t("Animal")))
+    print(asked(Animal.self, Dog.self))
+    print(asked(t("Animal"), t("Dog")))
+    print(asked(Int.self, Int.self))
+    print(asked(t("Int"), t("Int")))
+    print(asked(Int.self, String.self))
+    print(asked(t("Int"), t("String")))
+    print(asked(Int?.self, Int.self))
+    print(asked(t("Int?"), t("Int")))
+    print(asked(Int?.self, String.self))
+    print(asked(t("Int?"), t("String")))
+    print(asked(Dog?.self, Animal.self))
+    print(asked(t("Dog?"), t("Animal")))
+    print(asked(Int[]?.self, Int.self))
+    print(asked(t("Int[]?"), t("Int")))
+    print(asked(Int[]?.self, Int[].self))
+    print(asked(t("Int[]?"), t("Int[]")))
+    print(asked(Int[].self, Int?.self))
+    print(asked(t("Int[]"), t("Int?")))
+    print(asked(Point.self, (any Any).self))
+    print(asked(t("Point"), t("any Any")))
+    print("\(forced(Dog.self, Animal.self)) | \(forced(t("Dog"), t("Animal")))")
+    print("\(forced(Int?.self, Int.self)) | \(forced(t("Int?"), t("Int")))")
+    print("\(forced(Int.self, Int?.self)) | \(forced(t("Int"), t("Int?")))")
+    print("\(forced(String.self, String.self)) | \(forced(t("String"), t("String")))")
+    print("\(forcedMany(Int[]?.self, Int.self)) \(forcedMany(t("Int[]?"), t("Int")))")
+}
+//=== a-value-of-a-type-known-only-at-run-time-is-cast-as-the-type-it-is-optimised
+//@ source: a-value-of-a-type-known-only-at-run-time-is-cast-as-the-type-it-is
+//@ run: run -O2
+//@ agree:
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-value-of-a-type-known-only-at-run-time-is-cast-to-an-existential-and-of-one
+//@ run: run -O0
+//@ agree: interpret
+//@ env: SABLE_CHECK_LEAKS=1
+// (#2203) The same to an instance of a generic protocol and to an 'any
+// Error', and of an 'any Error', a union and a closure.
+module Test
+
+protocol Make { static fn make() -> Self }
+
+protocol Holds<V> { fn held() -> V }
+
+class Base: Holds<Int> {
+    required init() { }
+    fn held() -> Int => 3
+}
+
+extension Base: Make { static fn make() -> Self => Self() }
+
+class Sub: Base {
+    required init() { super.init() }
+    override fn held() -> Int => 4
+}
+
+struct Text: Holds<String>, Make {
+    let t: String
+    fn held() -> String => t
+    static fn make() -> Text => Text(t: "t" + "u")
+}
+
+struct Bad: Error, Make {
+    let why: String
+    static fn make() -> Bad => Bad(why: "b" + "c")
+}
+
+fn asked<T: Make, U>(_ t: T.Type, _ u: U.Type) -> String {
+    let v = T.make()
+    if let r = v as? U { return "\(r)" }
+    return "none"
+}
+
+fn given<T, U>(_ v: T, _ u: U.Type) -> String {
+    if let r = v as? U { return "\(r)" }
+    return "none"
+}
+
+protocol Asks {
+    fn ask<T, U>(_ v: T, _ u: U.Type) -> String
+    fn force<T, U>(_ v: T, _ u: U.Type) -> U
+}
+
+struct Asking: Asks {
+    fn ask<T, U>(_ v: T, _ u: U.Type) -> String => given(v, u)
+    fn force<T, U>(_ v: T, _ u: U.Type) -> U => v as! U
+}
+
+fn both<T, U>(_ v: T, _ u: U.Type) {
+    let asks: any Asks = Asking()
+    print("\(given(v, u)) | \(asks.ask(v, u))")
+}
+
+fn main() {
+    let types: [String: Type] = ["Base": Base.self, "Text": Text.self, "Bad": Bad.self, "any Holds<Int>": (any Holds<Int>).self,
+        "any Holds<String>": (any Holds<String>).self, "any Error": (any Error).self]
+    fn t(_ name: String) -> Type => types[name]!
+    print("\(asked(Base.self, (any Holds<Int>).self)) | \(asked(t("Base"), t("any Holds<Int>")))")
+    print("\(asked(Text.self, (any Holds<Int>).self)) | \(asked(t("Text"), t("any Holds<Int>")))")
+    print("\(asked(Text.self, (any Holds<String>).self)) | \(asked(t("Text"), t("any Holds<String>")))")
+    print("\(asked(Bad.self, (any Error).self)) | \(asked(t("Bad"), t("any Error")))")
+    print("\(asked(Text.self, (any Error).self)) | \(asked(t("Text"), t("any Error")))")
+    let word = "w" + "x"
+    both(Bad(why: word) as any Error, Bad.self)
+    both(Bad(why: word) as any Error, Text.self)
+    both(Bad(why: word), (any Error).self)
+    both(word as (Int | String), String.self)
+    both(word as (Int | String), Int.self)
+    both(word, (Int | String).self)
+    both(Sub() as Base, Sub.self)
+    both(Base(), Sub.self)
+    both(Sub() as AnyObject, Base.self)
+    both(Sub(), AnyObject.self)
+    both((1, word) as (Int, String)?, (Int, String).self)
+    both([word: 1], [String: Int].self)
+    both([word: 1], [String: String].self)
+    let asks: any Asks = Asking()
+    print(asks.force(Sub() as Base, Sub.self).held())
+    print(asks.force({ () -> String in word } as (() -> String)?, (() -> String).self)())
+}
+//=== a-value-of-a-type-known-only-at-run-time-is-cast-to-an-existential-and-of-one-optimised
+//@ source: a-value-of-a-type-known-only-at-run-time-is-cast-to-an-existential-and-of-one
+//@ run: run -O2
+//@ agree:
+//@ env: SABLE_CHECK_LEAKS=1
+//=== a-type-opened-where-it-is-to-be-sendable-or-plain-data
+//@ run: run
+//@ agree: interpret
+// #4188: what the type is made of says it, and one that is runs.
+module Test
+protocol Named { fn name() -> String }
+final class Counter: Named {
+    var n = 0
+    fn name() -> String => "counter"
+}
+struct Fixed: Named {
+    let n = 0
+    fn name() -> String => "fixed"
+}
+enum Level: U8 { Low, High }
+struct Plain: PlainData { var n: Int }
+fn crosses<T: Sendable>(_ t: T.Type) { print("crosses \(t)") }
+fn asked<T>(_ t: T.Type) where T: Named & Sendable { print("asked \(t)") }
+fn bytes<T: PlainData>(_ t: T.Type) { print("bytes \(t)") }
+
+fn main() {
+    let sendable: Type[] = [Int.self, String.self, (Int, String).self, Int[].self, Int?.self, Level.self, Fixed.self, Plain.self, Type.self]
+    for t in sendable { crosses(t) }
+    asked(Fixed.self as Type)
+    let plain: Type[] = [Int.self, F64.self, U8.self, Plain.self]
+    for t in plain { bytes(t) }
+}
+//=== a-type-that-is-not-sendable-opened-where-it-is-to-be-traps
+//@ run: run
+//@ agree: interpret
+module Test
+protocol Named { fn name() -> String }
+final class Counter: Named {
+    var n = 0
+    fn name() -> String => "counter"
+}
+struct Fixed: Named {
+    let n = 0
+    fn name() -> String => "fixed"
+}
+@noncopy struct File { }
+enum Level: U8 { Low, High }
+struct Plain: PlainData { var n: Int }
+fn crosses<T: Sendable>(_ t: T.Type) { print("crosses \(t)") }
+fn asked<T>(_ t: T.Type) where T: Named & Sendable { print("asked \(t)") }
+fn bytes<T: PlainData>(_ t: T.Type) { print("bytes \(t)") }
+
+fn main() {
+    let t: Type = Counter.self
+    crosses(t)
+}
+//=== a-type-that-is-not-sendable-opened-where-it-is-to-conform-too-traps
+//@ run: run
+//@ agree: interpret
+module Test
+protocol Named { fn name() -> String }
+final class Counter: Named {
+    var n = 0
+    fn name() -> String => "counter"
+}
+struct Fixed: Named {
+    let n = 0
+    fn name() -> String => "fixed"
+}
+@noncopy struct File { }
+enum Level: U8 { Low, High }
+struct Plain: PlainData { var n: Int }
+fn crosses<T: Sendable>(_ t: T.Type) { print("crosses \(t)") }
+fn asked<T>(_ t: T.Type) where T: Named & Sendable { print("asked \(t)") }
+fn bytes<T: PlainData>(_ t: T.Type) { print("bytes \(t)") }
+
+fn main() {
+    let t: any Named.Type = Counter.self
+    asked(t)
+}
+//=== a-type-that-is-not-plain-data-opened-where-it-is-to-be-traps
+//@ run: run
+//@ agree: interpret
+module Test
+protocol Named { fn name() -> String }
+final class Counter: Named {
+    var n = 0
+    fn name() -> String => "counter"
+}
+struct Fixed: Named {
+    let n = 0
+    fn name() -> String => "fixed"
+}
+@noncopy struct File { }
+enum Level: U8 { Low, High }
+struct Plain: PlainData { var n: Int }
+fn crosses<T: Sendable>(_ t: T.Type) { print("crosses \(t)") }
+fn asked<T>(_ t: T.Type) where T: Named & Sendable { print("asked \(t)") }
+fn bytes<T: PlainData>(_ t: T.Type) { print("bytes \(t)") }
+
+fn main() {
+    let t: Type = String.self
+    bytes(t)
+}
+//=== a-cast-between-type-parameters-makes-no-case-of-an-integer
+//@ run: run
+//@ agree: interpret
+// #4783: 'n as? Level' makes an integer a case where it is written so, and a
+// cast in a generic function asks what the value is, whichever way that is
+// compiled: nor is a number a 'Char' there, or a 'Char' a number.
+module Test
+enum Level: Int { Low, High }
+@flags enum Set2: Int { A = 1, B = 2 }
+fn cast<T, U>(_ v: T, _ u: U.Type) -> Bool => (v as? U) != none
+fn to<U>(_ v: Int, _ u: U.Type) -> Bool => (v as? U) != none
+fn letter<U>(_ v: Char, _ u: U.Type) -> Bool => (v as? U) != none
+fn byte<U>(_ v: U8, _ u: U.Type) -> Bool => (v as? U) != none
+fn held<T, U>(_ v: T?, _ u: U.Type) -> Bool => (v as? U) != none
+fn level<T>(_ v: T) -> Bool => (v as? Level) != none
+fn char<T>(_ v: T) -> Bool => (v as? Char) != none
+fn known<T>(_ v: T) -> Bool where T == Int => (v as? Level) != none
+fn matched<T>(_ v: T) -> Bool {
+    return match v {
+        case let l as Level => true
+        default             => false
+    }
+}
+
+fn main() {
+    let one = 1
+    let maybe: Int? = 1
+    print("both: \(cast(one, Level.self)) \(cast(maybe, Level.self)) \(cast(one, Set2.self)) \(cast('A', U32.self)) \(cast(65 as U8, Char.self))")
+    print("target: \(to(one, Level.self)) \(letter('A', U32.self)) \(byte(65, Char.self)) \(held(maybe, Level.self))")
+    print("value: \(level(one)) \(level(maybe)) \(char(65 as U8)) \(matched(one))")
+    let l: Type = Level.self
+    print("opened: \(cast(one, l)) \(cast(maybe, l)) \(to(one, l))")
+    let a: any Any = one
+    print("held: \((a as? Level) != none)")
+    let s: Type = Set2.self
+    print("flags: \(cast(Set2.A, Int.self)) \(cast(one, s)) \(cast(Set2.A, Set2.self)) \(cast(Set2.A, s)) \(cast([one], Set2[].self))")
+    print("one: \(cast(Level.High, Level.self)) \(to(one, Int.self)) \(level(Level.High)) \(matched(Level.Low)) \(cast(Level.High, l))")
+    print("written: \((one as? Level) != none) \((7 as? Level) != none) \((3 as? Set2) != none) \(known(one))")
+}
+//=== a-static-requirement-makes-the-class-the-type-is
+//@ run: run -O0
+//@ agree: interpret
+// 'Self' is the class opened, not the one that wrote the conformance (#4780).
+module Test
+
+protocol Make {
+    init()
+    static fn make() -> Self
+    static fn size() -> Int
+    fn held() -> Int
+    fn again() -> Self
+}
+
+protocol Refined: Make {
+}
+
+open class Base {
+    public required init() {
+    }
+
+    open fn n() -> Int => 3
+}
+
+extension Make {
+    fn again() -> Self => Self.make()
+    static fn size() -> Int => Self().held() * 10
+}
+
+extension Base: Refined {
+    static fn make() -> Self => Self()
+    fn held() -> Int => n()
+}
+
+open class Sub: Base {
+    override open fn n() -> Int => 4
+}
+
+final class Leaf: Sub {
+    override fn n() -> Int => 5
+}
+
+fn all<T: Make>(_ t: T.Type) -> String =>
+    "\(T.make().held()) \(T().held()) \(T.size()) \(T.make().again().held()) \(T.make()) \(T())"
+
+fn refined<T: Refined>(_ t: T.Type) -> Int => T.make().held()
+
+@main
+fn main() {
+    print(all(Base.self))
+    print(all(Sub.self))
+    print(all(Leaf.self))
+    let types: (any Make.Type)[] = [Base.self, Sub.self, Leaf.self]
+    for type in types {
+        print(all(type))
+    }
+
+    let others: (any Refined.Type)[] = [Base.self, Sub.self, Leaf.self]
+    for type in others {
+        print(refined(type))
+    }
+}
+//=== a-static-requirement-makes-the-class-the-type-is-optimized
+//@ source: a-static-requirement-makes-the-class-the-type-is
+//@ run: run -O2
+//=== a-static-requirement-makes-the-class-another-module-derives
+//@ run: -q run
+//@ agree: -q run --release
+//@ no-file
+module Unused
+//--- package.sb
+import Sable.Build
+
+let manifest = Package { name: "app", version: "1.0.0" }
+//--- src/base.sb
+module App.Bases
+
+public protocol Make {
+    static fn make() -> Self
+    fn held() -> Int
+}
+
+public open class Base {
+    public required init() {
+    }
+
+    public open fn n() -> Int => 3
+}
+
+extension Base: Make {
+    public static fn make() -> Self => Self()
+    public fn held() -> Int => n()
+}
+
+public fn opened(_ types: (any Make.Type)[]) {
+    for type in types {
+        print(text(type))
+    }
+}
+
+fn text<T: Make>(_ t: T.Type) -> String => "\(T.make().held()) \(T.make())"
+//--- src/derived.sb
+module App.Derived
+
+import App.Bases
+
+open class Sub: Base {
+    public override open fn n() -> Int => 4
+}
+
+final class Leaf: Sub {
+    public override fn n() -> Int => 5
+}
+
+public fn all() -> (any Make.Type)[] {
+    final class Local: Sub {
+        public override fn n() -> Int => 6
+    }
+
+    return [Base.self, Sub.self, Leaf.self, Local.self]
+}
+//--- src/main.sb
+module App
+
+import App.Bases
+import App.Derived
+
+fn main() {
+    opened(all())
+}

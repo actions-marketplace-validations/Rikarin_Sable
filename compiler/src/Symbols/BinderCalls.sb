@@ -353,6 +353,11 @@ extension Binder {
         }
     }
 
+    static fn isFunctionOrOptional(_ type: TypeSymbol) -> Bool {
+        let held = (type as? OptionalTypeSymbol)?.underlyingType ?? type
+        return held is FunctionTypeSymbol
+    }
+
     fn bindInvocationArguments(_ syntax: InvocationExpressionSyntax, _ expectedType: TypeSymbol?, speculative: Bool) -> BoundExpression {
         let node = syntax.node
 
@@ -405,6 +410,11 @@ extension Binder {
             // 'f?()' inside 'if f != none' calls through the optional 'f' is
             // declared: narrowing takes nothing away (#811).
             callee = asDeclaredOptional(callee)
+        }
+
+        // 'f(1)' of an 'f: ((Int) -> Int)&' calls what it refers to.
+        if let reference = callee.type as? ReferenceTypeSymbol, Binder.isFunctionOrOptional(reference.referencedType) {
+            callee = Binder.dereferenced(callee)
         }
 
         if let group = callee as? BoundFunctionGroup {
@@ -1166,6 +1176,11 @@ extension Binder {
             // One settled to a type that mentions it, as a call recursing at
             // 'T[]' settles T (#878), is converted to as any other is.
             if Binder.mentionsUnsettled(wanted, resolved.typeParameters, substitution) || Binder.mentionsUnsettled(wanted, ownerTypeParameters, substitution) {
+                // A function named, which nothing was said of (#2173).
+                if arguments[i] is BoundFunctionGroup {
+                    untold.append(arguments[i])
+                }
+
                 converted.append(arguments[i])
                 continue
             }
@@ -1515,6 +1530,49 @@ extension Binder {
         return made
     }
 
+    /// The closure 'CCallback' or 'withCallback' makes C a function of takes
+    /// the context C hands back, a pointer, last among its parameters or
+    /// first, as 'context:' says (S3228). What the call does not say, a
+    /// place in a variable or a type parameter's function, the library
+    /// looks at as it runs.
+    fn checkCallbackContext(_ call: BoundCall) {
+        let function = call.function
+        let makes = function.functionKind == .Initializer && Binder.initializedType(function)?.name == "CCallback" || function.name == "withCallback"
+        if !makes || diagnosticBag.isSuppressed || Visibility.moduleOf(function)?.name != "Sable.Interop" || call.arguments.count != function.parameters.count {
+            return
+        }
+
+        var given: BoundExpression? = none
+        var place: String? = none
+        for i in 0..<call.arguments.count {
+            if function.parameters[i].name == "closure" {
+                given = call.arguments[i]
+            } else if function.parameters[i].name == "position", let literal = call.arguments[i] as? BoundLiteral, case .Token(.Text(let name))? = literal.value {
+                place = name
+            }
+        }
+
+        guard let closure = given, let type = closure.type as? FunctionTypeSymbol, !type.parameterTypes.contains(where: { $0.isError }) else {
+            return
+        }
+
+        let first = type.parameterTypes.first.map { Compilation.isCPointer($0) } ?? false
+        let last = type.parameterTypes.last.map { Compilation.isCPointer($0) } ?? false
+        let takesIt = place == "First" ? first : place == "Last" ? last : first || last
+        if takesIt {
+            return
+        }
+
+        let wanted = place == "First" ? "first" : place == "Last" ? "last" : "first or last"
+        let other = place == "First" && last ? ", or leave out 'context: .First', as its last is a pointer" : place == "Last" && first ? ", or say 'context: .First', as its first is a pointer" : ""
+        error(
+            .ERR_CallbackWithoutContext,
+            closure.syntax.span,
+            "C hands a callback its context back, and '\(type.toDisplayString())' has no 'RawPtr<Opaque>' \(wanted) among its parameters to take it: "
+            + "add 'context: RawPtr<Opaque>' there\(other)"
+        )
+    }
+
     /// Whether the code being bound is in the declaration a type parameter
     /// is of.
     fn isInScope(_ parameter: TypeParameterSymbol) -> Bool {
@@ -1568,6 +1626,12 @@ extension Binder {
     static fn whyUnsaid(_ argument: BoundExpression, _ written: ExpressionSyntax?, _ untold: BoundExpression[]) -> String? {
         if Binder.isNone(argument) {
             return ": 'none' alone does not say what it is optional of, so give it a type, as in 'let x: Int? = none'"
+        }
+
+        if let group = argument as? BoundFunctionGroup {
+            let function = group.candidates[0]
+            let why = group.candidates.count == 1 && function.declaresGeneric ? "'\(function.name)' is generic, and nothing here says what it gives" : "'\(function.name)' may be several functions"
+            return ": \(why), so call it in a closure that says so, as in '{ (x: Int) -> Int in \(function.name)(x) }'"
         }
 
         guard let syntax = written else {

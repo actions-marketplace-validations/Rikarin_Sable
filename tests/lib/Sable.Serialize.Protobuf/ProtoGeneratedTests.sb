@@ -464,3 +464,351 @@ fn aGeneratedMessageWritesNumbersNotFiniteAsText() throws {
         expect(read.fDouble.isNaN == value.isNaN && read.fFloat.isNaN == value.isNaN)
     }
 }
+
+// ---- A message in many pieces (#3688) ----------------------------------------------
+
+@protobuf(source: """
+    syntax = "proto2";
+    package test.pieces;
+
+    message Tags {
+      repeated int32 names = 1;
+      optional int32 last = 2;
+    }
+
+    message Request {
+      optional int32 id = 1;
+      optional Tags tags = 2;
+      oneof pick {
+        Tags other = 3;
+        Request deep = 4;
+        string text = 5;
+      }
+      // Held in an array, as a Request holds one.
+      optional Request next = 6;
+      repeated int32 names = 7;
+      optional group Part = 8 {
+        repeated int32 names = 1;
+      }
+      extensions 100 to 199;
+    }
+
+    extend Request {
+      optional Tags extra = 100;
+    }
+    """)
+enum Pieces { }
+
+/// `count` times the bytes.
+fn pieces(_ piece: U8[], _ count: Int) -> U8[] {
+    var all: U8[] = []
+    all.reserveCapacity(piece.count * count)
+    for _ in 0..<count {
+        all.append(contentsOf: piece)
+    }
+
+    return all
+}
+
+// The names a request read from that field holds.
+fn names(_ request: Pieces.Request, _ field: String) -> Int {
+    return match field {
+        case "tags" => request.tags!.names.count
+        case "other" => match request.pick! {
+            case .Other(let tags) => tags.names.count
+            case _                => -1
+        }
+        case "deep" => match request.pick! {
+            case .Deep(let deep) => deep.names.count
+            case _               => -1
+        }
+        case "next"  => request.next!.names.count
+        case "part"  => request.part!.names.count
+        case "extra" => request.extra!.names.count
+        case _       => -1
+    }
+}
+
+// A field in n pieces allocates what its arrays grow by, not a copy of them
+// for each piece; and holds them all. A case that is `@indirect` has a box a
+// piece, and an extension the unknown field it is kept as.
+@test(arguments: [
+    ("tags", 0, [0x12 as U8, 2, 0x08, 1]),
+    ("other", 0, [0x1A, 2, 0x08, 1]),
+    ("deep", 1, [0x22, 2, 0x38, 1]),
+    ("next", 0, [0x32, 2, 0x38, 1]),
+    ("part", 0, [0x43, 0x08, 1, 0x44]),
+    ("extra", 1, [0xA2, 0x06, 2, 0x08, 1]),
+])
+fn aMessageInManyPiecesIsMergedWhereItIs(_ field: String, _ each: Int, _ piece: U8[]) {
+    let few = pieces(piece, 10)
+    let many = pieces(piece, 2000)
+    var count = 0
+    let least = allocations(during: { count = names(try! Pieces.Request.parse(few), field) })
+    expect(count == 10)
+    let most = allocations(during: { count = names(try! Pieces.Request.parse(many), field) })
+    expect(count == 2000)
+    expect(most <= least + 2000 * each + 40, "\(field): \(least) allocations for 10 pieces, \(most) for 2000")
+}
+
+@test
+fn aJsonValueInManyPiecesIsMergedWhereItIs() {
+    // A Value whose list_value is { values: [{}] }, and one whose
+    // struct_value is { fields: { "a": {} } }.
+    var count = 0
+    let list = pieces([0x32, 2, 0x0A, 0], 2000)
+    let lists = allocations(during: {
+        if case .ListValue(let read) = (try! ProtoStructValue.parse(list)).kind! {
+            count = read.values.count
+        }
+    })
+
+    expect(count == 2000)
+    expect(lists < 60, "\(lists) allocations")
+
+    // A key each is made: they are counted against one struct of all.
+    var body: U8[] = []
+    var split: U8[] = []
+    for i in 0..<1000 {
+        let entry = [0x0A as U8, 4, 0x0A, 2, U8(i >> 6), U8(i & 63)]
+        body.append(contentsOf: entry)
+        split.append(contentsOf: [0x2A, 6])
+        split.append(contentsOf: entry)
+    }
+
+    let one = allocations(during: { count = (try! ProtoStruct.parse(body)).fields.count })
+    expect(count == 1000)
+    let structs = allocations(during: {
+        if case .StructValue(let read) = (try! ProtoStructValue.parse(split)).kind! {
+            count = read.fields.count
+        }
+    })
+
+    expect(count == 1000)
+    expect(structs <= one + 10, "\(one) allocations in one piece, \(structs) in 1000")
+}
+
+// What a malformed piece held before its fault is merged, as a message's
+// own fields read before one are; what the pieces before it held stays.
+@test(arguments: [0x12 as U8, 0x1A, 0x32])
+fn aMalformedPieceLeavesWhatWasReadBeforeIt(_ tag: U8) {
+    // names = 1 (or, of next, 7), last = 2 (or id = 1); then a varint cut off.
+    let first: U8 = tag == 0x32 ? 0x38 : 0x08
+    let second: U8 = tag == 0x32 ? 0x08 : 0x10
+    var request = Pieces.Request()
+    var reader = ProtoReader([tag, 4, first, 5, second, 6, tag, 3, second, 7, first])
+    expectThrows(ProtoError.self) { try request.merge(from: &reader) }
+    if tag == 0x32 {
+        expect(request.next!.names == [5] && request.next!.id == 7)
+        return
+    }
+
+    var tags = request.tags
+    if tag == 0x1A {
+        if case .Other(let other) = request.pick! {
+            tags = other
+        }
+    }
+
+    expect(tags!.names == [5] && tags!.last == 7)
+}
+
+@test
+fn aMemberOfAnotherKindBeginsAnew() throws {
+    // other = { names: [1] }, text = "a", other = { names: [2] }.
+    let request = try Pieces.Request.parse([0x1A, 2, 0x08, 1, 0x2A, 1, 0x61, 0x1A, 2, 0x08, 2])
+    var tags = Pieces.Tags()
+    tags.names = [2]
+    expect(request.pick! == .Other(tags))
+}
+
+// A message of more fields than an integer has bits.
+@protobuf(source: """
+    syntax = "proto3";
+    package test.wide;
+
+    message Wide {
+      int32 f1 = 1; int32 f2 = 2; int32 f3 = 3; int32 f4 = 4; int32 f5 = 5; int32 f6 = 6; int32 f7 = 7; int32 f8 = 8;
+      int32 f9 = 9; int32 f10 = 10; int32 f11 = 11; int32 f12 = 12; int32 f13 = 13; int32 f14 = 14; int32 f15 = 15; int32 f16 = 16;
+      int32 f17 = 17; int32 f18 = 18; int32 f19 = 19; int32 f20 = 20; int32 f21 = 21; int32 f22 = 22; int32 f23 = 23; int32 f24 = 24;
+      int32 f25 = 25; int32 f26 = 26; int32 f27 = 27; int32 f28 = 28; int32 f29 = 29; int32 f30 = 30; int32 f31 = 31; int32 f32 = 32;
+      int32 f33 = 33; int32 f34 = 34; int32 f35 = 35; int32 f36 = 36; int32 f37 = 37; int32 f38 = 38; int32 f39 = 39; int32 f40 = 40;
+      int32 f41 = 41; int32 f42 = 42; int32 f43 = 43; int32 f44 = 44; int32 f45 = 45; int32 f46 = 46; int32 f47 = 47; int32 f48 = 48;
+      int32 f49 = 49; int32 f50 = 50; int32 f51 = 51; int32 f52 = 52; int32 f53 = 53; int32 f54 = 54; int32 f55 = 55; int32 f56 = 56;
+      int32 f57 = 57; int32 f58 = 58; int32 f59 = 59; int32 f60 = 60; int32 f61 = 61; int32 f62 = 62; int32 f63 = 63; int32 f64 = 64;
+      Wide deep = 70;
+      string text = 71;
+    }
+    """)
+enum Many { }
+
+@test
+fn aJsonFieldTwiceIsAnErrorPastTheSixtyFourthToo() throws {
+    let read = try Many.Wide.parse(json: "{\"f1\": 1, \"f64\": 64, \"deep\": {\"f64\": 2, \"text\": \"a\"}, \"text\": \"b\"}")
+    expect(read.f1 == 1 && read.f64 == 64 && read.deep!.f64 == 2 && read.deep!.text == "a" && read.text == "b")
+    for field in ["\"f1\": 1", "\"f64\": 1", "\"deep\": {}", "\"text\": \"a\""] {
+        expectThrows(ProtoError.self) { _ = try Many.Wide.parse(json: "{\(field), \(field)}") }
+    }
+}
+
+@protobuf(source: """
+    syntax = "proto3";
+    message Chosen {
+      oneof o1 { int32 f1 = 1; string f2 = 2; } oneof o2 { int32 f3 = 3; string f4 = 4; } oneof o3 { int32 f5 = 5; string f6 = 6; } oneof o4 { int32 f7 = 7; string f8 = 8; } oneof o5 { int32 f9 = 9; string f10 = 10; }
+      oneof o6 { int32 f11 = 11; string f12 = 12; } oneof o7 { int32 f13 = 13; string f14 = 14; } oneof o8 { int32 f15 = 15; string f16 = 16; } oneof o9 { int32 f17 = 17; string f18 = 18; } oneof o10 { int32 f19 = 19; string f20 = 20; }
+      oneof o11 { int32 f21 = 21; string f22 = 22; } oneof o12 { int32 f23 = 23; string f24 = 24; } oneof o13 { int32 f25 = 25; string f26 = 26; } oneof o14 { int32 f27 = 27; string f28 = 28; } oneof o15 { int32 f29 = 29; string f30 = 30; }
+      oneof o16 { int32 f31 = 31; string f32 = 32; } oneof o17 { int32 f33 = 33; string f34 = 34; } oneof o18 { int32 f35 = 35; string f36 = 36; } oneof o19 { int32 f37 = 37; string f38 = 38; } oneof o20 { int32 f39 = 39; string f40 = 40; }
+      oneof o21 { int32 f41 = 41; string f42 = 42; } oneof o22 { int32 f43 = 43; string f44 = 44; } oneof o23 { int32 f45 = 45; string f46 = 46; } oneof o24 { int32 f47 = 47; string f48 = 48; } oneof o25 { int32 f49 = 49; string f50 = 50; }
+      oneof o26 { int32 f51 = 51; string f52 = 52; } oneof o27 { int32 f53 = 53; string f54 = 54; } oneof o28 { int32 f55 = 55; string f56 = 56; } oneof o29 { int32 f57 = 57; string f58 = 58; } oneof o30 { int32 f59 = 59; string f60 = 60; }
+      oneof o31 { int32 f61 = 61; string f62 = 62; } oneof o32 { int32 f63 = 63; string f64 = 64; } oneof o33 { int32 f65 = 65; string f66 = 66; } oneof o34 { int32 f67 = 67; string f68 = 68; } oneof o35 { int32 f69 = 69; string f70 = 70; }
+      oneof o36 { int32 f71 = 71; string f72 = 72; } oneof o37 { int32 f73 = 73; string f74 = 74; } oneof o38 { int32 f75 = 75; string f76 = 76; } oneof o39 { int32 f77 = 77; string f78 = 78; } oneof o40 { int32 f79 = 79; string f80 = 80; }
+      oneof o41 { int32 f81 = 81; string f82 = 82; } oneof o42 { int32 f83 = 83; string f84 = 84; } oneof o43 { int32 f85 = 85; string f86 = 86; } oneof o44 { int32 f87 = 87; string f88 = 88; } oneof o45 { int32 f89 = 89; string f90 = 90; }
+      oneof o46 { int32 f91 = 91; string f92 = 92; } oneof o47 { int32 f93 = 93; string f94 = 94; } oneof o48 { int32 f95 = 95; string f96 = 96; } oneof o49 { int32 f97 = 97; string f98 = 98; } oneof o50 { int32 f99 = 99; string f100 = 100; }
+      oneof o51 { int32 f101 = 101; string f102 = 102; } oneof o52 { int32 f103 = 103; string f104 = 104; } oneof o53 { int32 f105 = 105; string f106 = 106; } oneof o54 { int32 f107 = 107; string f108 = 108; } oneof o55 { int32 f109 = 109; string f110 = 110; }
+      oneof o56 { int32 f111 = 111; string f112 = 112; } oneof o57 { int32 f113 = 113; string f114 = 114; } oneof o58 { int32 f115 = 115; string f116 = 116; } oneof o59 { int32 f117 = 117; string f118 = 118; } oneof o60 { int32 f119 = 119; string f120 = 120; }
+      oneof o61 { int32 f121 = 121; string f122 = 122; } oneof o62 { int32 f123 = 123; string f124 = 124; } oneof o63 { int32 f125 = 125; string f126 = 126; } oneof o64 { int32 f127 = 127; string f128 = 128; } oneof o65 { int32 f129 = 129; string f130 = 130; }
+    }
+    """)
+enum Picks { }
+
+@test
+fn aMessageOfAnyNumberOfFieldsAndOneofsChecksEachOne() throws {
+    let read = try Picks.Chosen.parse(json: "{\"f1\": 1, \"f64\": \"a\", \"f65\": 65, \"f128\": \"b\", \"f130\": \"c\"}")
+    expect(read.o1 == .F1(1) && read.o32 == .F64("a") && read.o33 == .F65(65) && read.o64 == .F128("b") && read.o65 == .F130("c"))
+    expect(try Picks.Chosen.parse(read.serializedBytes()) == read)
+    for field in ["\"f1\": 1", "\"f64\": \"\"", "\"f65\": 1", "\"f130\": \"\""] {
+        let error = require(expectThrows { _ = try Picks.Chosen.parse(json: "{\(field), \(field)}") })
+        expect("\(error)".contains("the field is given twice"))
+    }
+
+    for (first, second) in [(1, 2), (63, 64), (127, 128), (129, 130)] {
+        let error = require(expectThrows { _ = try Picks.Chosen.parse(json: "{\"f\(first)\": 1, \"f\(second)\": \"\"}") })
+        expect("\(error)".contains("another field of the oneof 'o\(second / 2)' is given"))
+    }
+}
+
+@protobuf(source: """
+    syntax = "proto3";
+    package nulls;
+    import "google/protobuf/struct.proto";
+    import "google/protobuf/duration.proto";
+    message Nulls {
+      repeated google.protobuf.Value values = 1;
+      map<string, google.protobuf.Value> by_name = 2;
+      repeated google.protobuf.NullValue nulls = 3;
+      map<int32, google.protobuf.NullValue> by_number = 4;
+      repeated google.protobuf.Duration times = 5;
+      map<string, int32> numbers = 6;
+      repeated string names = 7;
+      map<string, google.protobuf.Duration> times_by_name = 8;
+      google.protobuf.Value value = 9;
+    }
+    """)
+enum Null { }
+
+@test(arguments: [
+    "{\"values\":[null,1.5,null]}", "{\"byName\":{\"a\":null,\"b\":[null]}}", "{\"nulls\":[null,null]}",
+    "{\"byNumber\":{\"1\":null}}", "{\"value\":null}",
+])
+fn aNullOfATypeThatHasItIsRead(_ json: String) throws {
+    let message = try Null.Nulls.parse(json: json)
+    expect(try message.jsonString() == json)
+    expect(try Null.Nulls.parse(message.serializedBytes()) == message)
+    // The same through the descriptor.
+    let read = try ProtoJson.read(json, as: Null.Nulls.protoDescriptor, registry: Null.protoRegistry())
+    expect(try ProtoJson.write(read) == json)
+    expect(read.serialize() == message.serializedBytes())
+}
+
+@test
+fn aNullIsKeptAsAValuesNull() throws {
+    let message = try Null.Nulls.parse(json: "{\"values\": [null], \"byName\": {\"a\": null}, \"nulls\": [null, 0, \"NULL_VALUE\"]}")
+    expect(message.values.count == 1 && message.values[0].kind == .NullValue(.nullValue))
+    expect(message.byName["a"]?.kind == .NullValue(.nullValue))
+    expect(message.nulls == [.nullValue, .nullValue, .nullValue])
+}
+
+@test(arguments: [
+    ("{\"times\": [null]}", "a repeated field's value cannot be null"), ("{\"names\": [\"a\", null]}", "a repeated field's value cannot be null"),
+    ("{\"numbers\": {\"a\": null}}", "a map's value cannot be null"), ("{\"timesByName\": {\"a\": null}}", "a map's value cannot be null"),
+])
+fn aNullOfAnotherTypeIsRefused(_ json: String, _ reason: String) {
+    let generated = require(expectThrows { _ = try Null.Nulls.parse(json: json) })
+    expect("\(generated)".contains(reason))
+    let dynamic = require(expectThrows { _ = try ProtoJson.read(json, as: Null.Nulls.protoDescriptor, registry: Null.protoRegistry()) })
+    expect("\(dynamic)".contains(reason))
+}
+
+@protobuf(source: """
+    syntax = "proto2";
+    package held;
+    import "google/protobuf/any.proto";
+    message Item { optional int32 n = 1; optional Part part = 2; optional google.protobuf.Any any = 3; }
+    message Part { optional Kind kind = 1; }
+    enum Kind { SMALL = 0; LARGE = 1; }
+    message Holds {
+      optional google.protobuf.Any any = 1;
+      repeated google.protobuf.Any all = 2;
+      map<string, google.protobuf.Any> by_name = 3;
+    }
+    // With extensions, written through its descriptor.
+    message Open { optional google.protobuf.Any any = 1; extensions 100 to 199; }
+    """)
+enum Held { }
+
+@protobuf(source: """
+    syntax = "proto3";
+    package elsewhere;
+    import "google/protobuf/any.proto";
+    message Far { string s = 1; Inner inner = 2; google.protobuf.Any any = 3; }
+    message Inner { int64 i = 1; }
+    """)
+enum Elsewhere { }
+
+@test
+fn anAnysTypeIsFoundInTheOutermostMessages() throws {
+    var part = Held.Part()
+    part.kind = .large
+    var item = Held.Item()
+    item.n = 5
+    item.part = part
+    var outer = Held.Item()
+    outer.any = ProtoAny(packing: item)
+    let written = "{\"@type\":\"type.googleapis.com/held.Item\",\"any\":{\"@type\":\"type.googleapis.com/held.Item\",\"n\":5,\"part\":{\"kind\":\"LARGE\"}}}"
+
+    var holds = Held.Holds()
+    holds.any = ProtoAny(packing: outer)
+    holds.all = [ProtoAny(packing: part), ProtoAny(packing: ProtoEmpty())]
+    holds.byName["a"] = ProtoAny(packing: part)
+    let json = try holds.jsonString()
+    expect(json.hasPrefix("{\"any\":\(written),\"all\":[{\"@type\":\"type.googleapis.com/held.Part\",\"kind\":\"LARGE\"},"))
+    expect(try Held.Holds.parse(json: json) == holds)
+
+    var open = Held.Open()
+    open.any = ProtoAny(packing: outer)
+    expect(try open.jsonString() == "{\"any\":\(written)}")
+    expect(try Held.Open.parse(json: "{\"any\":\(written)}") == open)
+}
+
+@test
+fn anAnysTypeOfAnotherFileIsFoundInTheRegistryGiven() throws {
+    var part = Held.Part()
+    part.kind = .large
+    var far = Elsewhere.Far()
+    far.s = "a"
+    far.inner = Elsewhere.Inner()
+    far.inner!.i = 7
+    // Of the outermost message's file, which the registry given has not.
+    far.any = ProtoAny(packing: part)
+    var holds = Held.Holds()
+    holds.any = ProtoAny(packing: far)
+    let registry = Elsewhere.protoRegistry()
+    let json = try holds.jsonString(registry: registry)
+    expect(json == "{\"any\":{\"@type\":\"type.googleapis.com/elsewhere.Far\",\"s\":\"a\",\"inner\":{\"i\":\"7\"},\"any\":{\"@type\":\"type.googleapis.com/held.Part\",\"kind\":\"LARGE\"}}}")
+    expect(try Held.Holds.parse(json: json, registry: registry) == holds)
+
+    let unwritten = require(expectThrows(ProtoError.self) { _ = try holds.jsonString() })
+    expect("\(unwritten)".contains("the Any's type 'type.googleapis.com/elsewhere.Far' is not in the registry"))
+    let unread = require(expectThrows(ProtoError.self) { _ = try Held.Holds.parse(json: json) })
+    expect("\(unread)".contains("the Any's type 'type.googleapis.com/elsewhere.Far' is not in the registry"))
+}

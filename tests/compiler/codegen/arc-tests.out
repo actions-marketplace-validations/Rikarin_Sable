@@ -127,14 +127,6 @@ gone 601
 gone 500
 gone 600
 3.0
-drop 2
-drop 700
-drop 701
-drop 700
-drop 700
-drop 2
-drop 2
-2
 end
 gone 1
 //=== a-closure-made-in-the-frame-retains-nothing-it-captures
@@ -2037,3 +2029,45 @@ node 11
 node 111
 deinit 111
 deinit 11
+//=== a-variable-an-inlined-loop-stores-again-lets-go-of-what-it-held
+true
+deinit
+--
+true
+deinit
+end
+//=== a-variable-an-inlined-loop-stores-again-lets-go-of-what-it-held-unoptimised
+true
+deinit
+--
+true
+deinit
+end
+//=== an-array-a-loop-was-left-early-is-changed-in-place
+1000 changed in place
+1000 changed in place
+//=== an-array-a-loop-was-left-early-is-changed-in-place-unoptimised
+1000 changed in place
+1000 changed in place
+//=== an-array-read-through-a-reference-parameter-grows-in-place
+124251 grown in place
+124251 grown in place
+124251 grown in place
+//=== an-array-read-through-a-reference-parameter-grows-in-place-unoptimised
+124251 grown in place
+124251 grown in place
+124251 grown in place
+//=== a-consuming-optional-or-union-hands-over-the-array-in-it
+101 1
+101 1
+101 1
+101 1
+//=== a-consuming-optional-or-union-hands-over-the-array-in-it-unoptimised
+101 1
+101 1
+101 1
+101 1
+//=== an-object-in-an-optional-a-generic-match-asks-for-is-let-go-of-once
+never 4 -1 5
+//=== an-object-in-an-optional-a-generic-match-asks-for-is-let-go-of-once-unoptimised
+never 4 -1 5

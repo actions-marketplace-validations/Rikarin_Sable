@@ -601,6 +601,32 @@ final class Manifest {
         return name.isEmpty ? "an executable's name is empty: letters, digits, '-', '_' and '.'" : none
     }
 
+    /// Why a package's executable cannot be called 'name'; none when it can.
+    /// The program is written under that name in the profile's directory, so
+    /// it is one file's name, on every system: a path in it would have a
+    /// package write where it says (#3082).
+    static fn programNameProblem(_ name: String) -> String? {
+        if name.isEmpty {
+            return "an executable's name is empty: it is the name of the program's file"
+        }
+
+        if name.contains(where: { $0 == '/' || $0 == '\\' || $0 == ':' || $0 == '\t' || Toml.isControl($0) }) {
+            return "'\(name)' is not an executable's name: it is one file's name, with no '/', '\\', ':' or control character in it"
+        }
+
+        // "." and ".." end in a dot, as do names Windows drops the end of.
+        if name.hasSuffix(".") || name.hasSuffix(" ") {
+            return "'\(name)' is not an executable's name: a file's name does not end in '.' or a space"
+        }
+
+        // With an extension too: 'nul.exe' is the device.
+        if Manifest.isWindowsDevice(name.split(separator: '.')[0].trimmed()) {
+            return "'\(name)' cannot be an executable's name: it is a name Windows keeps for a device, so no file can be called so there"
+        }
+
+        return none
+    }
+
     /// Whether Windows keeps the name, in any case, for a device.
     static fn isWindowsDevice(_ name: String) -> Bool {
         let lower = name.lowercased()
@@ -802,7 +828,7 @@ final class ManifestReader {
         var libPath: String? = none
         var libKind: LibraryKind? = none
         if let lib = table(root, "lib", "lib") {
-            libPath = string(lib, "path", "lib.path")
+            libPath = ownPath(lib, "path", "lib.path")
             if let kind = string(lib, "kind", "lib.kind") {
                 if kind == "static" {
                     libKind = .Static
@@ -827,7 +853,7 @@ final class ManifestReader {
             } else {
                 for element in binValue.items {
                     let name = string(element, "name", "bin.name")
-                    let path = string(element, "path", "bin.path")
+                    let path = ownPath(element, "path", "bin.path")
                     guard let binName = name else {
                         if element.get("name") == none {
                             errorAt(element, "bin", "an executable needs a name: .executable(\"name\", path: ...)")
@@ -836,7 +862,9 @@ final class ManifestReader {
                         continue
                     }
 
-                    if bins.contains(where: { $0.name == binName }) {
+                    if let problem = Manifest.programNameProblem(binName) {
+                        error(element, "name", "bin.name", problem)
+                    } else if bins.contains(where: { $0.name == binName }) {
                         error(element, "name", "bin.name", "two binaries are called '\(binName)'")
                     }
 
@@ -878,6 +906,12 @@ final class ManifestReader {
         if let g = table(root, "generators", "generators") {
             warnUnknown(g, "generators", ["inputs", "step-limit"])
             generatorInputs = strings(g, "inputs", "generators.inputs") ?? []
+            for (i, input) in generatorInputs.enumerated() {
+                if !ManifestReader.isRelativeWithin(input) {
+                    errorAt(g.get("inputs")!.items[i], "generators.inputs", "'\(input)' is not a path inside the package: a generator is given files of its package alone (docs/08 §8.3)")
+                }
+            }
+
             if let value = g.get("step-limit") {
                 if value.isInteger && value.integer >= 1 && value.integer <= SourceGenerators.mostSteps {
                     generatorStepLimit = value.integer
@@ -1193,8 +1227,20 @@ final class ManifestReader {
         return lints
     }
 
+    /// The path of a file the package is built of: one of its own (#4565).
+    fn ownPath(_ table: TomlValue, _ key: String, _ path: String) -> String? {
+        let written = string(table, key, path)
+        if let given = written, !ManifestReader.isRelativeWithin(given) {
+            error(table, key, path, "'\(given)' is not a path inside the package: a package is built of its own files (docs/05 §5.2.2)")
+        }
+
+        return written
+    }
+
+    /// Whether a path written in a manifest stays in the package's directory,
+    /// links aside. Windows drops the spaces at the end of a name.
     static fn isRelativeWithin(_ path: String) -> Bool =>
-        !path.isEmpty && !FileGlob.isRooted(path) && !path.replacing("\\", with: "/").split(separator: '/').contains("..")
+        !path.isEmpty && !FileGlob.isRooted(path) && !path.replacing("\\", with: "/").split(separator: '/').contains(where: { $0.trimmed() == ".." })
 
     fn readWorkspace(_ table: TomlValue) -> WorkspaceSpec {
         for key in table.keys {
@@ -1756,7 +1802,7 @@ final class ManifestReader {
 
     fn readBuild(_ table: TomlValue) -> BuildSpec? {
         warnUnknown(table, "build", ["script", "allow-net", "allow-exec", "allow-read", "allow-write", "allow-env"])
-        guard let script = string(table, "script", "build.script") else {
+        guard let script = ownPath(table, "script", "build.script") else {
             if table.get("script") == none {
                 error(table, "build", "build.script", "a build script needs its path: .script(\"...\")")
             }

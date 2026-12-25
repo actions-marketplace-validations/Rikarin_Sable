@@ -43,6 +43,10 @@ struct Http3ServerState {
     /// The streams of the requests and pushes being answered.
     var answering: QuicStream[] = []
 
+    /// The tasks that answer them, by the request's stream, or by the push's
+    /// ID as `pushTask` has it.
+    var tasks: (Int, Task<()>)[] = []
+
     /// What cancels each request handled (`HttpServerRequest.aborted`), by
     /// its stream's number.
     var aborts: (Int, CancellationTokenSource)[] = []
@@ -76,6 +80,9 @@ final class Http3ServerConnection: ServerConnection {
     let control: Mutex<QuicStream?> = Mutex(none)
     let writeLock: AsyncMutex = AsyncMutex()
 
+    /// Told once `end` has sent the close.
+    let sent: Promise<Bool, Never> = Promise()
+
     init(_ server: HttpServer, _ quic: QuicConnection, _ timer: ConnectionTimer, _ info: ConnectionInfo) {
         self.server = server
         self.quic = quic
@@ -103,6 +110,24 @@ final class Http3ServerConnection: ServerConnection {
         }
     }
 
+    fn cancelRequests() {
+        for (_, task) in state.withLock({ $0.tasks }) {
+            task.cancel()
+        }
+    }
+
+    /// The number of a push's task: none of a stream's.
+    static fn pushTask(_ id: Int) -> Int => -1 - id
+
+    /// The task of the number is over.
+    fn taskEnded(_ number: Int) {
+        state.withLock { all in
+            if let index = all.tasks.firstIndex(where: { $0.0 == number }) {
+                all.tasks.remove(at: index)
+            }
+        }
+    }
+
     fn drain() {
         let connection = self
         unsafe {
@@ -124,7 +149,12 @@ final class Http3ServerConnection: ServerConnection {
 
         if first {
             await quic.close(errorCode: code.code, reason: why)
+            sent.succeed(true)
         }
+    }
+
+    fn closeSent() async {
+        _ = await withTaskCancellationShield { await sent.value() }
     }
 
     /// GOAWAY sent, once: requests past the last taken are refused, and
@@ -144,7 +174,8 @@ final class Http3ServerConnection: ServerConnection {
         }
 
         if let stream = control.withLock({ $0 }) {
-            await writeLock.lock()
+            // Sent whether or not the task is cancelled: it is sent once.
+            await withTaskCancellationShield { try! await writeLock.lock() }
             _ = try? await stream.write(Http3Frame.goaway(id: id).encoded())
             writeLock.unlock()
         }
@@ -217,6 +248,7 @@ final class Http3ServerConnection: ServerConnection {
                 }
 
                 all.active += 1
+                timer.clear()
                 all.answering.append(stream)
                 if stream.id > all.lastStream {
                     all.lastStream = stream.id
@@ -233,10 +265,15 @@ final class Http3ServerConnection: ServerConnection {
 
             // Kept past QUIC's idle timeout until it is answered.
             quic.beginUse()
-            timer.clear()
             timer.headBegins(stream.id, within: limits.requestHeadersTimeout)
-            unsafe {
-                _ = Task.detached { await connection.answer(stream) }
+            // Begun under the lock, which it takes to say that it is over.
+            state.withLock { all in
+                unsafe {
+                    all.tasks.append((stream.id, Task.detached {
+                        await connection.answer(stream)
+                        connection.taskEnded(stream.id)
+                    }))
+                }
             }
         }
 
@@ -256,15 +293,28 @@ final class Http3ServerConnection: ServerConnection {
             source.cancel()
         }
 
+        // The tasks of the requests are cancelled where this one is, and end
+        // before it does.
         if waiting {
-            _ = await waiter.receive()
+            _ = await withTaskCancellationShield { await waiter.receive() }
+        }
+
+        // Once this returns, the listener whose socket it shares may be
+        // closed.
+        if state.withLock({ $0.closed }) {
+            await closeSent()
         }
     }
 
-    /// The keep-alive's time started, if no request is under way.
+    /// The keep-alive's time started, if no request is under way: under the
+    /// lock a request begins under, or one that came as this looked would be
+    /// left with it, and cut off when it ran out.
     fn idle() {
-        if state.withLock({ $0.active == 0 }) {
-            timer.expire(after: limits.keepAliveTimeout)
+        let at = timer.deadline(after: limits.keepAliveTimeout)
+        state.withLock { all in
+            if all.active == 0 {
+                timer.expire(at: at)
+            }
         }
     }
 
@@ -426,15 +476,18 @@ final class Http3ServerConnection: ServerConnection {
         let reader = Http3FrameReader(stream)
         reader.maxFrameSize = limits.maxRequestHeadSize
         var fields: HttpHeaders? = none
+        var isTooLarge = false
         do {
-            while fields == none {
+            while fields == none && !isTooLarge {
                 guard let (type, length) = try await reader.nextHead() else {
                     break
                 }
 
                 if type == Http3Frame.headers {
+                    // Refused by its length, with none of it gathered.
                     if length > limits.maxRequestHeadSize {
-                        throw HttpError.Http3(.excessiveLoad, "a header section of \(length) bytes")
+                        isTooLarge = true
+                        break
                     }
 
                     var section: U8[] = []
@@ -451,7 +504,11 @@ final class Http3ServerConnection: ServerConnection {
                     do {
                         fields = try decoder.decode(section)
                     } catch {
-                        throw HttpError.Http3(.qpackDecompressionFailed, "a header section QPACK cannot read")
+                        guard case .Http3(let code, _) = error, code == .excessiveLoad else {
+                            throw HttpError.Http3(.qpackDecompressionFailed, "a header section QPACK cannot read")
+                        }
+
+                        isTooLarge = true
                     }
                 } else if !Http3Frame.isAllowedOnRequest(type) || type == Http3Frame.data || type == Http3Frame.pushPromise {
                     throw HttpError.Http3(.frameUnexpected, "frame \(type) before a request's header section")
@@ -459,7 +516,7 @@ final class Http3ServerConnection: ServerConnection {
             }
         } catch {
             if case .Http3(let code, let why) = error {
-                if code == .frameUnexpected || code == .qpackDecompressionFailed || code == .excessiveLoad || code == .frameError {
+                if code == .frameUnexpected || code == .qpackDecompressionFailed || code == .frameError {
                     await end(code, why)
                 }
             }
@@ -469,10 +526,20 @@ final class Http3ServerConnection: ServerConnection {
         }
 
         timer.headCame(stream.id)
-        guard let given = fields, let request = Http2ServerConnection.requestFields(given) else {
+        if isTooLarge {
+            await refuse(stream, .requestHeaderFieldsTooLarge)
+            return
+        }
+
+        guard let given = fields, let request = Http2ServerConnection.requestFields(given, secure: info.isSecure, anyScheme: server.options.allowsOtherSchemes) else {
             stream.abortRead(errorCode: Http3ErrorCode.messageError.code)
             stream.abortWrite(errorCode: Http3ErrorCode.messageError.code)
             await finish(stream, unread: false)
+            return
+        }
+
+        if let status = Http2ServerConnection.check(request, limits) {
+            await refuse(stream, status)
             return
         }
 
@@ -511,9 +578,36 @@ final class Http3ServerConnection: ServerConnection {
         let promising = AsyncMutex()
         let began = Mutex(false)
         let connection = self
+        if !tunnel && request.headers.contains("expect") {
+            // Nothing interim comes once the response has begun.
+            let rate = limits.minResponseDataRate
+            body.beforeFirst = {
+                do {
+                    try await promising.lock()
+                } catch {
+                    throw .Cancelled
+                }
+
+                do {
+                    if !began.withLock({ $0 }) {
+                        try await connection.sendContinue(stream, rate)
+                    }
+                } catch {
+                    promising.unlock()
+                    throw error
+                }
+
+                promising.unlock()
+            }
+        }
+
         let (scheme, authority) = (request.scheme, request.authority)
         served.pusher = { target, fields in
-            await promising.lock()
+            // Cancelled as it waits, the handler's task promises nothing.
+            guard (try? await promising.lock()) != none else {
+                return false
+            }
+
             var pushed = false
             if !began.withLock({ $0 }) {
                 pushed = await connection.push(stream, scheme, authority, target, fields)
@@ -524,7 +618,7 @@ final class Http3ServerConnection: ServerConnection {
         }
 
         let response = await server.respond(to: served)
-        await promising.lock()
+        await withTaskCancellationShield { try! await promising.lock() }
         began.withLock { $0 = true }
         promising.unlock()
         do {
@@ -532,7 +626,7 @@ final class Http3ServerConnection: ServerConnection {
                 response.body.close()
                 stream.abortWrite(errorCode: Http3ErrorCode.messageError.code)
             } else {
-                try await respond(stream, response, head: request.method == .head, tunnel: tunnel, rate: bodyState.responseRate)
+                try await respond(stream, response, to: served, tunnel: tunnel, rate: bodyState.responseRate)
             }
         } catch {
             response.body.close()
@@ -541,6 +635,27 @@ final class Http3ServerConnection: ServerConnection {
         }
 
         await finish(stream, unread: !source.ended)
+    }
+
+    /// `100 Continue` written to a client that waits for it before it sends
+    /// its body: an interim response (RFC 9114 §4.1).
+    fn sendContinue(_ stream: QuicStream, _ rate: Int?) async throws(IoError) {
+        var fields = HttpHeaders()
+        fields.add(":status", "100")
+        var encoder = QpackEncoder()
+        try await send(stream, Http3Frame(Http3Frame.headers, payload: encoder.encode(fields)).encoded(), rate)
+    }
+
+    /// A response of the status to a request no handler has, and what is
+    /// still to come of it not wanted.
+    fn refuse(_ stream: QuicStream, _ status: HttpStatus) async {
+        do {
+            try await respond(stream, HttpServer.errorResponse(status), to: none, rate: limits.minResponseDataRate)
+        } catch {
+            stream.abortWrite(errorCode: Http3ErrorCode.internalError.code)
+        }
+
+        await finish(stream, unread: true)
     }
 
     /// The stream's request answered: a body still coming is told to stop
@@ -644,8 +759,13 @@ final class Http3ServerConnection: ServerConnection {
             .get, target: target, headers: kept, body: .empty, bodyState: BodyState(limit: none), version: .Http3, scheme: scheme, authority: authority,
             connection: info, aborted: .never)
         let connection = self
-        unsafe {
-            _ = Task.detached { await connection.fulfil(id, promised) }
+        state.withLock { all in
+            unsafe {
+                all.tasks.append((Http3ServerConnection.pushTask(id), Task.detached {
+                    await connection.fulfil(id, promised)
+                    connection.taskEnded(Http3ServerConnection.pushTask(id))
+                }))
+            }
         }
 
         return true
@@ -683,7 +803,7 @@ final class Http3ServerConnection: ServerConnection {
             QuicVarint.append(id, to: &head)
             do {
                 try await stream.write(head)
-                try await respond(stream, response, head: false, rate: limits.minResponseDataRate)
+                try await respond(stream, response, to: request, rate: limits.minResponseDataRate)
             } catch {
                 response.body.close()
                 stream.abortWrite(errorCode: Http3ErrorCode.internalError.code)
@@ -729,10 +849,21 @@ final class Http3ServerConnection: ServerConnection {
         }
     }
 
+    /// The error, logged as the body's own.
+    fn fault(_ error: IoError, _ body: HttpBody, _ request: HttpServerRequest?) -> IoError {
+        if let answered = request {
+            server.noteCutOff(error, body, of: answered)
+        }
+
+        return error
+    }
+
     /// The response written on the stream: its header section, its body a
-    /// DATA frame at a time, and its trailer section; a tunnel's each read
-    /// sent as it comes. The client is to take it at the rate.
-    fn respond(_ stream: QuicStream, _ response: HttpResponse, head: Bool, tunnel: Bool = false, rate: Int?) async throws(IoError) {
+    /// DATA frame at a time, and its trailer section. One of no known length
+    /// is streamed (events, a tunnel's bytes): its head is sent at once, and
+    /// each read as it comes; one of a length, 64 KiB at a time. The client is
+    /// to take it at the rate.
+    fn respond(_ stream: QuicStream, _ response: HttpResponse, to request: HttpServerRequest?, tunnel: Bool = false, rate: Int?) async throws(IoError) {
         let body = response.body
         var headers = response.headers
         server.addServerFields(&headers, altSvc: none)
@@ -748,7 +879,7 @@ final class Http3ServerConnection: ServerConnection {
         }
 
         let code = response.status.code
-        let noBody = head || code == 204 || code == 304
+        let noBody = request?.method == .head || code == 204 || code == 304
         let promised = HttpServer.promisedLength(response)
         if let length = promised {
             fields.add("content-length", "\(length)")
@@ -766,8 +897,10 @@ final class Http3ServerConnection: ServerConnection {
         if noBody {
             body.close()
         } else {
-            if tunnel {
-                // The head now: the client speaks first, once it has it.
+            let isStreamed = tunnel || promised == none
+            if isStreamed {
+                // The head now: a tunnel's client speaks first, once it has
+                // it, and the first read may be long in coming.
                 try await send(stream, bytes, rate)
                 bytes = []
             }
@@ -777,10 +910,16 @@ final class Http3ServerConnection: ServerConnection {
             // §4.1.2).
             var left = promised ?? Int.max
             while left > 0 {
-                let step = try await body.read(upTo: left < 65536 ? left : 65536)
+                var step: U8[] = []
+                do {
+                    step = try await body.read(upTo: left < 65536 ? left : 65536)
+                } catch {
+                    throw fault(error, body, request)
+                }
+
                 if step.isEmpty {
                     if promised != none || body.isCut {
-                        throw .UnexpectedEof
+                        throw fault(.UnexpectedEof, body, request)
                     }
 
                     break
@@ -789,7 +928,7 @@ final class Http3ServerConnection: ServerConnection {
                 left -= step.count
                 Http3Frame.appendHead(&bytes, Http3Frame.data, step.count)
                 bytes.append(contentsOf: step)
-                if bytes.count >= 65536 || tunnel {
+                if bytes.count >= 65536 || isStreamed {
                     try await send(stream, bytes, rate)
                     total += bytes.count
                     bytes = []
@@ -797,7 +936,11 @@ final class Http3ServerConnection: ServerConnection {
             }
 
             if promised != none {
-                try await HttpServer.finish(body)
+                do {
+                    try await HttpServer.finish(body)
+                } catch {
+                    throw fault(error, body, request)
+                }
             }
 
             let trailers = body.trailers
@@ -805,7 +948,7 @@ final class Http3ServerConnection: ServerConnection {
                 do {
                     try trailers.validate()
                 } catch {
-                    throw error.asIoError
+                    throw fault(error.asIoError, body, request)
                 }
 
                 bytes.append(contentsOf: Http3Frame(Http3Frame.headers, payload: encoder.encode(Http2ServerConnection.lowercased(trailers))).encoded())

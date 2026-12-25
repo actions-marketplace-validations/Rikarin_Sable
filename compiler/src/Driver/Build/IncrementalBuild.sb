@@ -44,14 +44,18 @@ struct PlannedFile {
     var workspace: String? = none
     var packageName: String? = none
 
+    /// What its '#embed's may not lead out of (SourceFile.embedsWithin).
+    var embedsWithin: PathBounds? = none
+
     /// The fingerprint of what its '#embed's read (EmbeddedFiles), which
     /// its tree has.
     var embedded: String = ""
 
-    init(_ path: String, _ name: String, _ features: String[], workspace: String? = none, packageName: String? = none) {
+    init(_ path: String, _ name: String, _ features: String[], workspace: String? = none, packageName: String? = none, embedsWithin: PathBounds? = none) {
         self.path = path
         self.name = name
         self.features = features
+        self.embedsWithin = embedsWithin
         self.workspace = workspace
         self.packageName = packageName
     }
@@ -428,7 +432,7 @@ final class ProgramSources {
     }
 
     static fn treeOf(_ file: PlannedFile, _ parsed: ParsedFile, bodiesBlanked: Bool = false) -> SourceFile {
-        return SourceFile(file.name, parsed, packageName: file.packageName, workspace: file.workspace, directory: file.directory, bodiesBlanked: bodiesBlanked, embedded: file.embedded)
+        return SourceFile(file.name, parsed, packageName: file.packageName, workspace: file.workspace, directory: file.directory, embedsWithin: file.embedsWithin, bodiesBlanked: bodiesBlanked, embedded: file.embedded)
     }
 
     /// Files parsed several at once, as the C#'s Parallel.ForEach parses
@@ -531,7 +535,7 @@ final class ProgramSources {
         var made: SourceFile[] = []
         for j in 0..<plans[unit].files.count {
             let file = plans[unit].files[j]
-            let tree = SourceFile(deferred: file.name, texts[unit][j], parseOptions(file), packageName: file.packageName, workspace: file.workspace, directory: file.directory)
+            let tree = SourceFile(deferred: file.name, texts[unit][j], parseOptions(file), packageName: file.packageName, workspace: file.workspace, directory: file.directory, embedsWithin: file.embedsWithin)
             made.append(tree)
         }
 
@@ -968,7 +972,7 @@ struct IncrementalBuild {
                 let text = Library.source(file.path)
                 var features = file.features
                 features.sort()
-                let embedded = EmbeddedFiles.fingerprint(file.directory, text, optionsOf(file))
+                let embedded = EmbeddedFiles.fingerprint(file.directory, text, optionsOf(file), within: file.embedsWithin)
                 unitTexts.append(text)
                 unitHashes.append(IncrementalBuild.hash("\(file.name)\n\(features.joined(separator: ","))\n\(file.generators)\n\(embedded)\n\(text)"))
                 units[i].files[j].embedded = embedded
@@ -1073,6 +1077,17 @@ struct IncrementalBuild {
         }
 
         return outcome
+    }
+
+    /// Why an executable of the units, its own first, cannot be linked: it
+    /// starts nowhere (#2101). None for what need not start.
+    static fn startless(_ own: BuildUnit[], _ settings: BuildSettings) -> String? {
+        if settings.library != none || settings.plugin || settings.hotPatch || settings.session != none {
+            return none
+        }
+
+        // "bin app/server", or what the unit of a single file is called.
+        return Pipeline.startless(own.flatMap({ $0.trees }), Path.fileName(own[0].name))
     }
 
     /// The package a unit is of: a single file's is what the unit is called.
@@ -1666,12 +1681,17 @@ struct IncrementalBuild {
             moduleSees[moduleName] = IncrementalBuild.visibleModules(seen, allModules)
         }
 
+        // Whether the program starts in its package's library, for want of a
+        // start in its own file: the unit that has it makes the C 'main',
+        // which it does not for another program of the package (#2100).
+        let startsLater = !Compilation.anyStarts(own[0].trees)
         var used = 0
         for k in 0..<own.count {
             let visible = IncrementalBuild.visibleModules(facts[k], allModules)
+            let starts = k > 0 && startsLater && own[k].trees.contains(where: { Compilation.mayStart(in: $0, first: own[0].trees[0]) }) && Compilation.anyStarts(own[k].trees) ? "\nstarts" : ""
             let seen = IncrementalBuild.dependencyKey(k, dependencies[k], own, facts, faces, unitInterfaces, unitShapes, extensionShapes, declared, placed, visible, moduleSees, &used)
-            own[k].key = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(own[k].contentHash)\n\(k == 0 ? extensions : conformances[k])\n\(standard.contentHash)\n\(seen)\n\(dependencyEntries)\n\(handedTo[k])\(fields)")
-            own[k].around = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(standard.contentHash)\n\(dependencyEntries)\n\(handedTo[k])\(fields)")
+            own[k].key = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(own[k].contentHash)\n\(k == 0 ? extensions : conformances[k])\n\(standard.contentHash)\n\(seen)\n\(dependencyEntries)\n\(handedTo[k])\(fields)\(starts)")
+            own[k].around = IncrementalBuild.hash("\(settingsKey)\nunit \(own[k].name)\n\(standard.contentHash)\n\(dependencyEntries)\n\(handedTo[k])\(fields)\(starts)")
             own[k].sees = IncrementalBuild.hash("\(k == 0 ? extensions : conformances[k])\n\(seen)")
             if !own[k].isLibrary {
                 own[k].fields = IncrementalBuild.settingFields(settingsKey)
@@ -2017,6 +2037,10 @@ struct IncrementalBuild {
 
             if !makesLibraries {
                 progress.step()
+            }
+
+            if let problem = IncrementalBuild.startless(own, settings) {
+                return .failed([problem], warnings: warnings)
             }
 
             // What a function or a property of type 'some P' hides is what its
@@ -2430,6 +2454,11 @@ struct IncrementalBuild {
         // The libraries, where nothing of the program was compiled.
         if let failed = made.pool.finish() {
             return .failed(["internal error: compiling unit '\(failed.0)' failed:\n\(failed.1)"])
+        }
+
+        // Where nothing of the program was compiled again.
+        if let problem = IncrementalBuild.startless(own, settings) {
+            return .failed([problem], warnings: warnings)
         }
 
         // The runtime, as an archive of its own.

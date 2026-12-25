@@ -37,20 +37,34 @@ extension FunctionLowering {
         return known.typeKind != .Class && known.typeKind != .Actor && !ClassBound.isAnyObjectProtocol(known) && StructuralUnionTypeSymbol.of(known) == none
     }
 
+    /// Whether a cast is between the types it is written with: 'n as?
+    /// Status' makes an integer a case, where 'v as? U' of a generic function
+    /// asks whether the value is a U already, as it does of a U only its
+    /// metadata knows, whatever this instance makes of T and U (#4783).
+    fn convertsAsWritten(_ conversion: BoundConversion) -> Bool {
+        if let generic = genericCast, generic == conversion.syntax {
+            return false
+        }
+
+        let operand = generator.canonical(conversion.operand.type)
+        let asked = generator.canonical(SilGen.asked(conversion, conversion.type))
+        return operand.equals(sub(operand)) && asked.equals(sub(asked))
+    }
+
     /// Whether a cast is 'name as? any Named' or 'number as? Name' of a
     /// value whose type is known and told by it alone — what an optional's
     /// cast asks of what it holds ('held as? any Named', 'held' a 'Name?'):
     /// whether the type conforms, or is the one asked for, is known now (a
     /// number's to another number's too: 'as?' never converts one). Not a
     /// number's or a character's to a character or an enum, nor a
-    /// character's to a number: those convert.
+    /// character's to a number: those convert, where they are written so.
     fn isKnownErasure(_ conversion: BoundConversion) -> Bool {
         let wanted = castTo(conversion)
         if let existential = wanted as? ExistentialTypeSymbol {
             if existential.metatypeOf != none {
                 return false
             }
-        } else if !(wanted is NamedTypeSymbol || wanted is ArrayTypeSymbol || wanted is TupleTypeSymbol) || StructuralUnionTypeSymbol.of(wanted) != none || isOpaqueHere(wanted) || wanted.typeKind == .Protocol {
+        } else if !(wanted is NamedTypeSymbol || FunctionLowering.isOwnTypeAlone(wanted)) || StructuralUnionTypeSymbol.of(wanted) != none || isOpaqueHere(wanted) || wanted.typeKind == .Protocol {
             return false
         }
 
@@ -64,12 +78,13 @@ extension FunctionLowering {
         }
 
         let convertible = (core.isNumeric(known) || known.equals(core.char)) && (wanted.equals(core.char) || wanted.typeKind == .Enum)
-        if !(wanted is ExistentialTypeSymbol) && (convertible || known.equals(core.char) && core.isNumeric(wanted)) {
+        if !(wanted is ExistentialTypeSymbol) && (convertible || known.equals(core.char) && core.isNumeric(wanted)) && convertsAsWritten(conversion) {
             return false
         }
 
-        // An object is never a plain type's value ('box as? Name').
-        return (!ClassBound.isClass(known) || FunctionLowering.isPlain(wanted) || wanted is ArrayTypeSymbol || wanted is TupleTypeSymbol) && StructuralUnionTypeSymbol.of(known) == none
+        // An object is never a plain type's value ('box as? Name'), nor an
+        // array, a tuple or a closure (#2179).
+        return (!ClassBound.isClass(known) || FunctionLowering.isPlain(wanted) || FunctionLowering.isOwnTypeAlone(wanted)) && StructuralUnionTypeSymbol.of(known) == none
     }
 
     /// Whether two types are one in this instance. An instance is made
@@ -85,7 +100,9 @@ extension FunctionLowering {
             return false
         }
 
-        return lowered == otherLowered
+        // A '@flags' enum is not the integer it lowers to, which has an
+        // instance of its own.
+        return generator.metadataType(sub(type), lowered) == generator.metadataType(sub(other), otherLowered)
     }
 
     /// 'elements as? Element[]' for an S this instance makes a known
@@ -185,18 +202,7 @@ extension FunctionLowering {
         // 'x is Named' of a value only its metadata knows: its dynamic type
         // asked, or of an optional, what it holds, as 'as?' asks it.
         if isOpaqueHere(test.operand.type), let operandMetadata = metadataOf(sub(test.operand.type)), let wantedType = lowerType(castTarget(test.testedType)) {
-            if !(sub(test.testedType) is OptionalTypeSymbol) {
-                return opaqueTest(test, operandMetadata, wantedType)
-            }
-
-            guard let opaqueValue = borrow(test.operand) else {
-                return none
-            }
-
-            let dynamicType = emit(BuiltinInst("opaque_held_type", .metadata, [opaqueValue, operandMetadata]))
-            let isSubtype = emit(BuiltinInst("metadata_is_subtype", .bool, [dynamicType, emit(MetadataInst(wantedType))]))
-            end(opaqueValue)
-            return isSubtype
+            return opaqueTest(test, operandMetadata, wantedType)
         }
 
         // 't is any P.Type': whether the type conforms.
@@ -295,7 +301,7 @@ extension FunctionLowering {
                 return none
             }
 
-            let boxes = errorIs(error, boxed)
+            let boxes = errorIs(error, errorKind(test.testedType, boxed))
             end(error)
             return boxes
         }
@@ -303,9 +309,10 @@ extension FunctionLowering {
         // 'names is Int[]', 'pair is Name', 'name is Int[]': an array, a tuple
         // or a closure is of its own type alone, which the one asked for is
         // not (#1032).
-        if FunctionLowering.isOwnTypeAlone(operandHere) && !(askedHere is OptionalTypeSymbol) && !(operandHere is FunctionTypeSymbol && askedHere is FunctionTypeSymbol)
-            || ClassBound.isClass(operandHere) && FunctionLowering.isOwnTypeAlone(askedHere) {
-            return evaluates(test.operand) ? emit(IntegerLiteralInst(.bool, 0)) : none
+        // Two function types are one where they are held alike, as 'as?' has it.
+        if FunctionLowering.isOwnTypeAlone(operandHere) && !(askedHere is OptionalTypeSymbol) || ClassBound.isClass(operandHere) && FunctionLowering.isOwnTypeAlone(askedHere) {
+            let isOne = operandHere is FunctionTypeSymbol && askedHere is FunctionTypeSymbol && isSameHere(operandHere, askedHere)
+            return evaluates(test.operand) ? emit(IntegerLiteralInst(.bool, isOne ? 1 : 0)) : none
         }
 
         guard let target = lowerType(test.testedType) as? ClassType, let value = borrow(test.operand), SilType.isObjectReference(value.type) else {
@@ -378,7 +385,8 @@ extension FunctionLowering {
     /// 'x is Named', 'x is Name' of a value only its metadata knows: of an
     /// optional, at any depth, and of an existential, which may hold one
     /// (#1386), whether what it holds is one, none not, as 'x as? Named'
-    /// asks; of any other, whether its dynamic type is one.
+    /// asks; of any other, whether its dynamic type is one. An optional or a
+    /// union asked for is asked as 'as?' asks it.
     fn opaqueTest(_ test: BoundTypeTest, _ metadata: SilValue, _ wanted: SilType) -> SilValue? {
         guard let value = borrow(test.operand), let opaque = value.type as? OpaqueType else {
             return missing(test, "'is \(test.testedType.toDisplayString())' on '\(test.operand.type.toDisplayString())'")
@@ -388,16 +396,25 @@ extension FunctionLowering {
         let plain = function.addBlock()
         let after = function.addBlock()
         let answer = after.addArgument(.bool)
-        let kind = emit(BuiltinInst("metadata_kind", .int, [metadata]))
-        let optional = emit(BuiltinInst("cmp_eq_Int", .bool, [kind, emit(IntegerLiteralInst(.int, MetadataKind.Optional.value))]))
-        let existential = emit(BuiltinInst("cmp_eq_Int", .bool, [kind, emit(IntegerLiteralInst(.int, MetadataKind.Existential.value))]))
-        jump(CondBranchInst(emit(BuiltinInst("or_Bool", .bool, [optional, existential])), held, [], plain, []))
+
+        // An optional asked for, or a union, which may be of what a value
+        // of any type is: always asked as a cast is (#2207).
+        let target = castTarget(test.testedType)
+        let asksWhole = target is OptionalTypeSymbol || StructuralUnionTypeSymbol.of(target) != none
+        if asksWhole {
+            branch(held)
+        } else {
+            let kind = emit(BuiltinInst("metadata_kind", .int, [metadata]))
+            let optional = emit(BuiltinInst("cmp_eq_Int", .bool, [kind, emit(IntegerLiteralInst(.int, MetadataKind.Optional.value))]))
+            let existential = emit(BuiltinInst("cmp_eq_Int", .bool, [kind, emit(IntegerLiteralInst(.int, MetadataKind.Existential.value))]))
+            jump(CondBranchInst(emit(BuiltinInst("or_Bool", .bool, [optional, existential])), held, [], plain, []))
+        }
 
         current = held
         generator.erasesAny()
         let buffer = emit(BuiltinInst("opaque_alloc", .address(opaque), [metadata]))
         _ = emit(StoreInst(emit(CopyValueInst(value)), buffer, .Init))
-        guard let found = unwrapped(castTarget(test.testedType), test.syntax, buffer, metadata) else {
+        guard let found = opaqueAsked(target, test.syntax, buffer, metadata) else {
             return missing(test, "'is \(test.testedType.toDisplayString())' on '\(test.operand.type.toDisplayString())'")
         }
 
@@ -412,9 +429,11 @@ extension FunctionLowering {
         destroy(found.result)
         branch(after, emit(IntegerLiteralInst(.bool, 0)))
 
-        current = plain
-        let dynamicType = emit(BuiltinInst("opaque_held_type", .metadata, [value, metadata]))
-        branch(after, emit(BuiltinInst("metadata_is_subtype", .bool, [dynamicType, emit(MetadataInst(wanted))])))
+        if !asksWhole {
+            current = plain
+            let dynamicType = emit(BuiltinInst("opaque_held_type", .metadata, [value, metadata]))
+            branch(after, emit(BuiltinInst("metadata_is_subtype", .bool, [dynamicType, emit(MetadataInst(wanted))])))
+        }
 
         current = after
         end(value)
@@ -526,6 +545,15 @@ extension FunctionLowering {
         return value >= 0 && value < modulus
     }
 
+    /// An integer as another integer type's, or a trap where it does not
+    /// fit, also in a build without overflow checks: what asks takes no low
+    /// bits for it (BuiltinInst.always).
+    fn checkedConversion(_ value: SilValue, _ type: SilType) -> SilValue {
+        let converted = BuiltinInst("convert_\(value.type)_\(type)", type, [value])
+        converted.always = true
+        return emit(converted)
+    }
+
     fn numericConversion(_ conversion: BoundConversion) -> SilValue? {
         guard var value = expression(conversion.operand), let target = lowerType(conversion.type) else {
             return none
@@ -553,7 +581,7 @@ extension FunctionLowering {
                     return missing(conversion, "the conversion from \(value.type) to \(toRaw)")
                 }
 
-                value = emit(BuiltinInst(widen, toRaw, [value]))
+                value = checkedConversion(value, toRaw)
             }
 
             return caseOfValue(value, to, targetEnum)
@@ -572,7 +600,7 @@ extension FunctionLowering {
         }
 
         if target == .char && SilType.isInteger(value.type) {
-            let number = value.type == .int ? value : emit(BuiltinInst("convert_\(value.type)_Int", .int, [value]))
+            let number = value.type == .int ? value : checkedConversion(value, .int)
             let scalar = emit(BuiltinInst("char_from_Int", .tuple([.bool, .char]), [number]))
             let valid = emit(TupleExtractInst(scalar, 0))
             _ = emit(CondFailInst(emit(BuiltinInst("not_Bool", .bool, [valid])), "\(value.type) is not a Unicode scalar, so it is no Char"))
@@ -1197,9 +1225,10 @@ extension FunctionLowering {
         var receiverOf: (BoundExpression) -> BoundExpression = { $0 }
         while true {
             // An object on the way is where the value is: it is held, and
-            // what it is read from need not be a place (#1033).
+            // what it is read from need not be a place (#1033). So is what a
+            // reference on the way refers to (#2094).
             guard let field = optional as? BoundFieldAccess, let inner = field.receiver, let reached = field.type as? OptionalTypeSymbol, !field.flattensChain,
-                isChainedThrough(inner, field.field, field.syntax), !sub(reached.underlyingType).isReferenceType else {
+                isChainedThrough(inner, field.field, field.syntax), !sub(reached.underlyingType).isReferenceType, !(sub(reached.underlyingType) is ReferenceTypeSymbol) else {
                 break
             }
 
@@ -1234,7 +1263,7 @@ extension FunctionLowering {
         }
 
         if let element = expression as? BoundTupleElementAccess, let optional = sub(element.receiver.type) as? OptionalTypeSymbol,
-            let tuple = optional.underlyingType as? TupleTypeSymbol {
+            let tuple = Binder.reachedThrough(optional) as? TupleTypeSymbol {
             let type = tuple.elementTypes[element.index]
             return (receiver: element.receiver, through: { through in BoundTupleElementAccess(element.syntax, type, through, element.index) }, isOptional: sub(type) is OptionalTypeSymbol)
         }
@@ -1270,7 +1299,7 @@ extension FunctionLowering {
         // of the chain is reached inside the first, while 'h' lends it (#991).
         // So is what 'h?.file?.bump()' changes, which stays in 'h' (#1010).
         let unwrappedType = (sub(receiver.type) as! OptionalTypeSymbol).underlyingType
-        let changesInPlace = changes && !unwrappedType.isReferenceType
+        let changesInPlace = changes && !unwrappedType.isReferenceType && !(unwrappedType is ReferenceTypeSymbol)
         if changesInPlace || isMoveOnly(receiver), evaluated[receiver] == none, let first = chainedPart(receiver) {
             if first.isOptional {
                 return optionalChain(
@@ -1342,7 +1371,8 @@ extension FunctionLowering {
                 destroy(value)
             }
 
-            reachedThrough = BoundLocalAccess(receiver.syntax, temporary, narrowed: unwrappedType)
+            // A reference's members are those of what it refers to.
+            reachedThrough = Binder.dereferenced(BoundLocalAccess(receiver.syntax, temporary, narrowed: unwrappedType))
         }
 
         let moves = heldMoves()
@@ -1397,7 +1427,7 @@ extension FunctionLowering {
         }
 
         let unwrappedType = (sub(root.type) as! OptionalTypeSymbol).underlyingType
-        let writesBack = !unwrappedType.isReferenceType && !reachesObject(assignment.target, root)
+        let writesBack = !unwrappedType.isReferenceType && !(unwrappedType is ReferenceTypeSymbol) && !reachesObject(assignment.target, root)
 
         var borrows: SilValue[] = []
         var place: SilValue? = none
@@ -1441,7 +1471,7 @@ extension FunctionLowering {
             slots[temporary] = newSlot(payload.type, "$chained")
             bindLocal(temporary, payload, assignment.syntax, declaration: true)
             destroy(value)
-            through = BoundLocalAccess(root.syntax, temporary, narrowed: unwrappedType)
+            through = Binder.dereferenced(BoundLocalAccess(root.syntax, temporary, narrowed: unwrappedType))
         }
 
         guard let reached = unchained(assignment.target, root, through) else {
@@ -1527,7 +1557,7 @@ extension FunctionLowering {
                     holder = chained.underlyingType
                 }
 
-                if holder.isReferenceType {
+                if holder.isReferenceType || holder is ReferenceTypeSymbol {
                     return true
                 }
             }
@@ -1556,7 +1586,7 @@ extension FunctionLowering {
         }
 
         if let wrap = place as? BoundConversion, wrap.conversionKind == .OptionalWrap, let index = wrap.operand as? BoundIndexAccess, let inner = Binder.chainedIndexReceiver(index, core.optional) {
-            guard let receiver = unchained(inner, root, through) else {
+            guard let receiver = unchained(inner, root, through).map({ Binder.dereferenced($0) }) else {
                 return none
             }
 
@@ -1569,7 +1599,7 @@ extension FunctionLowering {
 
         if let index = place as? BoundIndexAccess {
             if let inner = Binder.chainedIndexReceiver(index, core.optional) {
-                guard let receiver = unchained(inner, root, through) else {
+                guard let receiver = unchained(inner, root, through).map({ Binder.dereferenced($0) }) else {
                     return none
                 }
 
@@ -1584,7 +1614,7 @@ extension FunctionLowering {
         }
 
         if let field = place as? BoundFieldAccess, let original = field.receiver {
-            guard let receiver = unchained(original, root, through) else {
+            guard let receiver = unchained(original, root, through).map({ Binder.dereferenced($0) }) else {
                 return none
             }
 
@@ -1603,7 +1633,7 @@ extension FunctionLowering {
         }
 
         if let element = place as? BoundTupleElementAccess {
-            guard let receiver = unchained(element.receiver, root, through) else {
+            guard let receiver = unchained(element.receiver, root, through).map({ Binder.dereferenced($0) }) else {
                 return none
             }
 

@@ -57,7 +57,9 @@ requirement. The modules of one package may import one another, in a cycle too,
 as the files of a module may name one another: they are compiled together.
 A type has no module's name: beside a module `App.Color`, `App` declares no type
 `Color`, nor a function `color` with types in its body beside an `App.color`,
-as what each declares would have one name (S2011). Packages may not depend on one another in a cycle (docs/05 §5.2).
+as what each declares would have one name (S2011). `Sable` and the names that
+start with `Sable.` are the standard library's modules: no other file declares
+one (S2012). Packages may not depend on one another in a cycle (docs/05 §5.2).
 
 Re-export:
 
@@ -474,7 +476,9 @@ says so (S1013).
 `inout` or `out` argument (an `out` one may be written `out x` instead), and
 an error anywhere else (S3209). A `T&` parameter only reads, so it takes a
 plain `x`. Anywhere else, `&expr` makes a reference value:
-`let first = &bag.items[0]` is an `Item&`, root-checked like any other.
+`let first = &bag.items[0]` is an `Item&`, root-checked like any other. A
+member of a reference, `first.name`, is that of what it refers to, through
+`?.` and `?[` too: `h?.item.name`, where `item` is an `Item&`.
 
 ```sable
 var v = Vec3(x: 1, y: 2, z: 3)
@@ -734,7 +738,9 @@ extension Sequence {                     // for every sequence, each its own
   pending defers run, and `next()` gives none.
 - **`defer`.** A `defer` runs as its scope is left, which may be when the
   generator finishes or when its iterator is dropped before it does — C#'s
-  `finally` on `Dispose`. A `defer` body cannot `yield` (S3481).
+  `finally` on `Dispose`. A `defer` body cannot `yield` (S3481), nor, in an
+  `async` generator, `await` (S3484): dropping an iterator waits for nothing,
+  whether a loop left early drops it or code that called `next()` itself.
 - **`async`.** An `async` generator's result is `some AsyncSequence<T>` (or
   `some AsyncIterator<T>`); its body may `await`, and `for await` goes
   through it.
@@ -861,7 +867,8 @@ enum cases.
   that throws part way through made nothing: the fields it had set are
   destroyed, those it had not are left alone, and no `deinit` runs.
 - Structs may conform to protocols, be generic, and nest other types.
-- `@noncopy struct` makes the type move-only and may declare `deinit`. The
+- `@noncopy struct` makes the type move-only and may declare `deinit`, which no
+  other value type, nor an extension, may (S3674): it has no one end. The
   value is the `deinit`'s own until it ends: it may set the struct's fields,
   call `mutating` methods of them and of the struct, and lend them `inout`.
   What it leaves in them is destroyed after it.
@@ -988,12 +995,15 @@ public open class Document: Serializable, Equatable {
   is not its own.
 - `override` is mandatory when overriding, of a method, a property and a
   subscript alike (S3042), and a call through a base class runs the override.
-  A class in another module overrides only what is `open` (S3044). A property
-  has the name of a base's that the class sees only to override it: one of the
-  two that is stored needs another name. What cannot be dispatched is not overridden: a method with
-  type parameters of its own (S3043), a stored property, which overrides
-  nothing either (S3116; a computed, observed or `lazy` one does both), and a
-  member of an extension that has no part in the class's vtable (S3116, §11).
+  A class in another module overrides only what is `open` (S3044). A member the
+  class does not see, `private` or internal to another module, is not there to
+  override: one of its name is another member, which the base class's code does
+  not call. A property has the name of a base's that the class sees only to
+  override it: one of the two that is stored needs another name. What cannot be
+  dispatched is not overridden: a method with type parameters of its own
+  (S3043), a stored property, which overrides nothing either (S3116; a computed,
+  observed or `lazy` one does both), and a member of an extension that has no
+  part in the class's vtable (S3116, §11).
 - `final` seals a single member.
 
 ### Explicit protocol implementation
@@ -1290,7 +1300,8 @@ Outside `@flags` no two cases share a value (S3142).
 
 - `Status.Closed as U8` is the integer a case is; `9 as Status` is the case
   an integer is, and traps when no case is it; `n as? Status` is that case,
-  or `none` when no case is it. Of a `@flags` enum, `n as? Permissions` is
+  or `none` when no case is it. A cast to or from a type parameter makes no
+  case of an integer: it asks whether the value is one. Of a `@flags` enum, `n as? Permissions` is
   the set, or `none` when a bit of `n` is no case's.
 - `"\(direction)"` is the case's name, `East`.
 - A `@flags` enum's value is any set of its cases: `[.Read, .Write]` is the
@@ -1470,7 +1481,8 @@ print(Dot().title())
 ```
 
 A member that is not seen is as good as not declared: it hides no other of its
-name, and no overload is chosen with it. So two files may mean two members by
+name, a type's own `internal` one neither what its protocol's extension gives
+nor its base class's, and no overload is chosen with it. So two files may mean two members by
 one name, each the one it sees.
 
 Two modules may each give a type a member of one name, parameters and labels,
@@ -1638,6 +1650,9 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
   compiled for its types.
 - Constraints: protocol conformance (`T: P`), class inheritance (`T: Widget`),
   same-type (`where S.Element == T`), `Sized`, `Copyable`, `Sendable`.
+- A type parameter has no default: `struct G<T = Int>` is an error (S1022), of
+  every declaration that has type parameters. An `alias` names a type with its
+  arguments written, `alias IntG = G<Int>`.
 - A method's `where Self: P` is asked of each call of it, and known in its
   body: `fn resolve<T>(_: T.Type) -> T where Self: Provides<T>`.
 - **Explicit type arguments** name a generic function's or method's type
@@ -1908,6 +1923,11 @@ struct Money {
 Overloadable: `+ - * / % & | ^ << >> == != < <= > >= [] ()` and prefix
 `- ! ~`. Not overloadable: `&& || ?? ?. = . as is` and compound assignment
 (derived from the binary operator automatically).
+
+An operator takes an access level, `static`, which it is without it too, and
+`nonisolated`. A subscript takes those, `private(set)`, `open`, `final`,
+`override` and `abstract`. Any other modifier on one is an error (S1016):
+neither may be `mutating` or `async`, nor may a subscript's `get` be `async`.
 
 An operator takes type parameters of its own, and a `where` clause, as a
 function does, so an operand can be of any type that conforms to a protocol
@@ -2435,7 +2455,7 @@ one; the opening argument is evaluated before the others. For each protocol
 `T` must conform to, the conformance registry is asked for the type's
 witness table: a type that does not conform is a **trap**, naming the type
 and the protocol (`'Zoo.Rock' does not conform to 'Zoo.Zero'`), as `as!`
-is. Test it first with `isSubtype(of:)` to choose another way:
+is; so is one that is not `Sendable` or `PlainData` where `T` is to be. Test it first with `isSubtype(of:)` to choose another way:
 
 ```sable
 if t.isSubtype(of: (any Zero).self) {
@@ -2503,7 +2523,12 @@ does not make.
 A type the program writes nowhere, `Pair<Zoo, Row>` of two types found as it
 runs, is laid out then. A generic class with a superclass, or with a stored
 closure whose type names a type parameter, is not laid out so: `instantiate`
-never gives one, be the type used elsewhere or not. A type made so conforms
+never gives one, be the type used elsewhere or not. Nor does it one whose
+constraints cannot be asked of types found as the program runs: a `where`
+clause that asks something of an associated type (`where S.Element == Int`),
+or a constraint to a generic protocol. Whether a type is Sendable or
+PlainData its metadata says, as it does to `isSubtype(of:)`; a generic struct
+made only as the program runs is not taken for PlainData. A type made so conforms
 to the protocols its generic type does, where the members that conformance
 is made of can be compiled once for every type argument, as a function
 opened on a `Type` is (above); where one cannot, `isSubtype(of:)` is false
@@ -2767,7 +2792,13 @@ elements are the set's: `Set<F64>([1, 2.5])`.
 A hole, `\(expr)`, writes its value: a string as it is, a number, a `Bool`
 or a `Char` as text, a `Formattable` value as its `format` writes it, an
 enum as its case's name, a `Debug` value as it describes itself, and
-anything else as `Reflect.describe` does. A colon after the expression starts
+anything else as `Reflect.describe` does: its type's name and its parts, a
+part of a type that is `Debug` as that describes itself, wherever it is — a
+field, a tuple's element, a case's payload, the error of an `any Error`. So
+what a type leaves out of its `debugDescription()` is in no text of a value
+that holds it. Only the value `Reflect.describe` or `Mirror` is given is taken
+apart though its type is `Debug`. A string or a character in such a text is
+written as a literal is, escaped. A colon after the expression starts
 a **format spec**, which runs to the hole's closing paren:
 
 ```sable
@@ -2976,6 +3007,15 @@ Three constructs open with `{`, and the rule between them is:
 Rule 2 is why a record literal has **no field shorthand**: `Point { x }` would
 be indistinguishable from a closure returning `x`, so a field always carries
 its value.
+
+### A reference to a function
+
+`f: ((Int) -> Int)&` refers to a function kept somewhere, and is called as that
+is: `f(1)`, `try f(1)` or `await f(1)` where it throws or is async, `f?(1)` of
+an optional one. `@Sendable` is said of a closure parameter or a property, not
+of a type, so no reference says it (S3093): one to a `@Sendable` property is of
+the function's type, and a function that is to cross to another task is taken
+by value, `f: @Sendable (Int) -> Int`.
 
 ### Capture semantics
 
@@ -3439,6 +3479,10 @@ awaited as the scope ends.
   that lets go last: it may use the object's own stored state, whose other
   owners are gone, where that is Sendable (S3207), and nothing else of the
   main actor's.
+- The function the program starts at, one named `main` or marked `@main` in a
+  module, runs on the main actor as a `@MainActor` one does, unless it is
+  `nonisolated`. Called from elsewhere, whether the program starts at it or
+  at another, it is awaited and hops there.
 - **Where a task runs.** One of `Task.spawn`, `Task.detached`, a group's
   `spawn` or `async let` runs on whichever worker thread is free, and after an
   `await` it may be on another. An actor's code runs on its actor, `@MainActor`
@@ -3613,6 +3657,14 @@ which comes inside the compiler), are S3690. An embedded file is part of the
 build: changing it builds the files that embed it again. A global's type may be
 left out when its value is an `#embed`, as for any literal.
 
+The package being built, and every other member of its workspace, may embed any
+file, `#embed("../shared/notes.txt")` or one named by its whole path. A
+dependency embeds files of its own directory alone: a path that leads out of it,
+by `..` or whole, is S3690, whether the file is there or not, and so, in a
+package from a registry or git, is a link that leads out. What its build script
+and its generators write may embed what they write beside it, too
+([docs/05](../docs/05-toolchain.md) §5.2.2).
+
 ### 21.2 Closures read while compiling
 
 ```sable
@@ -3696,7 +3748,7 @@ written into the program as a constant is. A parameter may be an
 | `@packed` / `@align(16)` | struct | Layout control |
 | `@test` / `@bench` | fn | Collected by `sable test` / `sable bench`; `@test` may say `arguments: [...]`, `tags: [...]`, `timeout: .seconds(5)` and `traps` (docs/05 §5.1) |
 | `@fuzz` | fn taking `U8[:]`, or one to four `Arbitrary` values | A fuzz target, run by `sable fuzz` under libFuzzer: it fails by trapping or throwing. `@fuzz(mutator: f)`: `f`, a function of the module taking an input and a `U64` seed, makes other inputs of one |
-| `@main` | fn | Program entry point: a module-level fn taking nothing and returning nothing or an `Int` exit status, one per module (S3514) |
+| `@main` | fn | Program entry point: a module-level fn taking nothing and returning nothing or an `Int` exit status, one per module (S3514). A program starts at one of its own package, before a `main` there; one in a dependency is an ordinary function to it |
 | `@generator("name", members: [...], always: true)` | fn in `generators/` | A source generator, run for declarations marked `@name`; `members` are the attributes it reads on fields, cases and parameters; `always` runs a package generator for every package (docs/08) |
 | `@discardable` | fn | Result may be ignored without `_ =` |
 | `@logMessage(.Info, "Order {id} shipped")` | fn without a body | Its body logs the template through Sable.Diagnostics' `LogMessage`: the first parameter is the logger (`Logger` or `Logger.Of<T>`), and each placeholder names one of the others, or a property of one (`{order.email}`); a placeholder that names none, a parameter in none, more than four, or a template that is not one is S3670 |
@@ -3903,8 +3955,9 @@ C's, and a struct that holds one beside other fields does not cross by value.)
 module for C, which reads and writes its storage by that name; it holds its
 initial value once the program has started. It is `unsafe` (§3), since C may
 write it from any thread.
-A variadic C function takes `CVarArg...` (Sable.Core: the integers, the floats,
-`Bool` and `RawPtr`) after at least one fixed parameter, and an `@extern` alone may: each
+A variadic C function takes `CVarArg...` (Sable.Core: the integers of up to 64
+bits, the floats, `Bool` and `RawPtr`; no other type can conform, S3224) after
+at least one fixed parameter, and an `@extern` alone may: each
 call passes its values with C's default promotions (an integer narrower than
 32 bits and `Bool` as an `int`, `F32` as a `double`), where the platform's C
 passes variable arguments — on arm64 macOS the stack, whatever registers are

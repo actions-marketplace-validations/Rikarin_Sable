@@ -37,24 +37,61 @@ public union EndpointAddress: Formattable, Sendable {
 /// let first = try! CertificateBuilder(subject: DistinguishedName([]), host: "localhost").selfSigned(with: key)
 /// let second = try! CertificateBuilder(subject: DistinguishedName([]), host: "localhost").selfSigned(with: key)
 /// let certificates = ServerCertificates(TlsServerOptions(certificateChain: [first], privateKey: key))
-/// certificates.reload(TlsServerOptions(certificateChain: [second], privateKey: key))
+/// try! certificates.reload(TlsServerOptions(certificateChain: [second], privateKey: key))
 /// assert(certificates.current.certificateChain == [second])
 /// ```
 @immutable
 public final class ServerCertificates {
-    let options: Mutex<TlsServerOptions>
+    let state: Mutex<CertificatesState>
 
     public init(_ options: TlsServerOptions) {
-        self.options = Mutex(options)
+        state = Mutex(CertificatesState { options: options })
     }
 
     /// The options a connection made now is answered with.
-    public var current: TlsServerOptions => options.withLock { $0 }
+    public var current: TlsServerOptions => state.withLock { $0.options }
 
     /// The options swapped for these, for connections made from now on.
-    public fn reload(_ options: TlsServerOptions) {
-        self.options.withLock { $0 = options }
+    /// Throws, and keeps those it has, where they can answer no client: a
+    /// key that is not the certificate's, or no certificate
+    /// (`TlsServerOptions.validate`).
+    public fn reload(_ options: TlsServerOptions) throws(TlsError) {
+        try options.validate()
+        state.withLock { all in
+            all.options = options
+            for listener in all.listeners {
+                listener.replace(ServerCertificates.http3(options))
+            }
+        }
     }
+
+    /// The listener told of each reload from now on, as TCP's connections
+    /// ask for the options of now: until `forget`.
+    fn keep(_ listener: QuicListener) {
+        state.withLock { all in
+            all.listeners.append(listener)
+            // Reloaded since the listener was bound.
+            listener.replace(ServerCertificates.http3(all.options))
+        }
+    }
+
+    /// The listener is closed.
+    fn forget(_ listener: QuicListener) {
+        state.withLock { $0.listeners.removeAll(where: { $0 === listener }) }
+    }
+
+    /// The options as HTTP/3's connections have them, by its ALPN.
+    static fn http3(_ options: TlsServerOptions) -> TlsServerOptions {
+        var tls = options
+        tls.applicationProtocols = ["h3"]
+        return tls
+    }
+}
+
+/// The options of now, and the listeners of HTTP/3 that are told of others.
+struct CertificatesState {
+    var options: TlsServerOptions
+    var listeners: QuicListener[] = []
 }
 
 /// An address a server listens on, the versions of HTTP it speaks there,
@@ -100,12 +137,18 @@ public struct ServerEndpoint: Sendable {
         self.protocols = protocols
     }
 
+    /// A Unix socket at the path. A file of a socket that no program listens
+    /// by any more, as one that crashed leaves, is replaced; a program that
+    /// still does has the path, and the server does not start: AddressInUse.
+    /// To tell, a connection to it is made and closed. The server removes the
+    /// file as it stops.
     public init(unixPath: String, protocols: HttpProtocols = .http1AndHttp2) {
         self.address = .Unix(unixPath)
         self.protocols = protocols
     }
 
-    /// The listening socket the process was given open as the descriptor.
+    /// The listening socket the process was given open as the descriptor, TCP's
+    /// or a Unix one.
     public init(descriptor: Int, protocols: HttpProtocols = .http1AndHttp2) {
         self.address = .Descriptor(descriptor)
         self.protocols = protocols
@@ -113,16 +156,20 @@ public struct ServerEndpoint: Sendable {
 
     /// The endpoints of the sockets systemd opened for the process (socket
     /// activation: `LISTEN_FDS`, `LISTEN_PID`); none when it opened none.
-    /// Each is TCP's, the address systemd bound it to.
+    /// Each is TCP's or a Unix socket, where systemd bound it. With a name,
+    /// those the `.socket` unit gives that `FileDescriptorName=` alone, for a
+    /// service that has others too.
     ///
     /// ```sable
     /// let endpoints = ServerEndpoint.systemdSockets()
     /// assert(endpoints.isEmpty || "\(endpoints[0].address)" == "fd:3")
     /// ```
-    public static fn systemdSockets(protocols: HttpProtocols = .http1AndHttp2) -> ServerEndpoint[] {
+    public static fn systemdSockets(named name: String? = none, protocols: HttpProtocols = .http1AndHttp2) -> ServerEndpoint[] {
         var endpoints: ServerEndpoint[] = []
         for descriptor in Systemd.listenDescriptors {
-            endpoints.append(ServerEndpoint(descriptor: descriptor, protocols: protocols))
+            if name == none || descriptor.name == name {
+                endpoints.append(ServerEndpoint(descriptor: descriptor.number, protocols: protocols))
+            }
         }
 
         return endpoints

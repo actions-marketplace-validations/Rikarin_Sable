@@ -67,6 +67,20 @@ final class BoundChainRest: BoundExpression {
     public override var children: BoundNode[] => [receiver]
 }
 
+/// A change on its own at the end of a '?.' chain, once what the chain
+/// starts from is reached: 'd["k"]?.append(2)' of 'o?.d["k"]?.append(2)'.
+/// It is lowered as that statement is, through a 'modify' that yields.
+final class BoundChainedStatement: BoundExpression {
+    let statement: BoundExpression
+
+    init(_ statement: BoundExpression, _ void: TypeSymbol) {
+        self.statement = statement
+        super.init(statement.syntax, void)
+    }
+
+    public override var children: BoundNode[] => [statement]
+}
+
 /// What one of the C#'s switch cases lowered an expression to: its
 /// value, none when it could not be lowered.
 struct ExpressionCase {
@@ -151,26 +165,28 @@ extension FunctionLowering {
         return value
     }
 
+    /// Whether the value is one the statement holds (holdRegion).
+    fn holdsForStatement(_ value: SilValue) -> Bool {
+        guard let block = current, let at = block.instructions.lastIndex(where: { ($0 as? CopyValueInst)?.value === value }) else {
+            return false
+        }
+
+        return block.instructions[at...].contains(where: { instruction in
+            guard let store = instruction as? StoreInst, let slot = store.address as? AllocStackInst else {
+                return false
+            }
+
+            return store.value === block.instructions[at] && heldRegions.contains(where: { $0 === slot })
+        })
+    }
+
     /// Lets go of the regions held since there were 'depth', where they are
     /// still held: those of an 'if let' went with its own scope.
     fn releaseRegions(_ depth: Int) {
         while heldRegions.count > depth {
             let slot = heldRegions.removeLast()
-            let at = scopes.last.flatMap({ cleanups in
-                cleanups.lastIndex(where: { cleanup in
-                    if case .Slot(let other) = cleanup {
-                        return other === slot
-                    }
-
-                    return false
-                })
-            })
-
-            if let found = at {
-                scopes[scopes.count - 1].remove(at: found)
-                if current != none {
-                    _ = emit(DestroyAddrInst(slot))
-                }
+            if leaveScope(slot), current != none {
+                _ = emit(DestroyAddrInst(slot))
             }
         }
     }
@@ -290,8 +306,17 @@ extension FunctionLowering {
             return optionalChain(rest.chained, rest.receiver, rest.through, flatten: rest.flatten, changes: rest.changes)
         }
 
+        if let chainedStatement = bound as? BoundChainedStatement {
+            guard let left = discardedStatement(chainedStatement.statement) else {
+                return none
+            }
+
+            destroy(left)
+            return UnitValue.instance
+        }
+
         // 'pair?.0': the element, reached through the optional.
-        if let chainedElement = bound as? BoundTupleElementAccess, let optionalType = sub(chainedElement.receiver.type) as? OptionalTypeSymbol, let chainedTuple = optionalType.underlyingType as? TupleTypeSymbol {
+        if let chainedElement = bound as? BoundTupleElementAccess, let optionalType = sub(chainedElement.receiver.type) as? OptionalTypeSymbol, let chainedTuple = Binder.reachedThrough(optionalType) as? TupleTypeSymbol {
             let elementType = chainedTuple.elementTypes[chainedElement.index]
             return optionalChain(
                 chainedElement,
@@ -475,6 +500,10 @@ extension FunctionLowering {
         if let element = bound as? BoundTupleElementAccess {
             if sub(element.receiver.type) is TupleTypeSymbol && !isTrivialType(element.receiver.type), let elementPlace = place(element) {
                 return emit(LoadInst(elementPlace))
+            }
+
+            if let read = readInBox(element) {
+                return read
             }
 
             guard let elementOf = borrow(element.receiver), elementOf.type is TupleType else {
@@ -771,7 +800,7 @@ extension FunctionLowering {
                 return ExpressionCase(none)
             }
 
-            return ExpressionCase(convert(owned(error), generator.anyErrorType(), conversion.syntax))
+            return ExpressionCase(convert(owned(error), from: errorKind(conversion.operand.type, error.type), generator.anyErrorType(), conversion.syntax))
         }
 
         if kind == .Existential {
@@ -839,7 +868,18 @@ extension FunctionLowering {
         if !(conversion.operand.type is OptionalTypeSymbol), let known = sub(conversion.operand.type) as? OptionalTypeSymbol {
             let seen = BoundConversion(conversion.syntax, conversion.type, BoundConversion(conversion.operand.syntax, known, conversion.operand, .Identity), .Explicit)
             if isOptionalCast(seen) {
+                let outer = genericCast
+                genericCast = conversion.syntax
+                defer {
+                    genericCast = outer
+                }
+
                 return ExpressionCase(optionalCast(seen))
+            }
+
+            // 'value as! Int' of a 'T' made an 'Int?': what it holds, or a trap (#2179).
+            if marked {
+                return ExpressionCase(unwrap(seen))
             }
         }
 
@@ -884,8 +924,9 @@ extension FunctionLowering {
             return ExpressionCase(errorCast(conversion))
         }
 
-        // 'n as? Status': the case an integer is, or none.
-        if marked, let to = castTo(conversion) as? NamedTypeSymbol, to.typeKind == .Enum, core.isInteger(sub(conversion.operand.type)) {
+        // 'n as? Status': the case an integer is, or none. Not 'v as? U'
+        // where they are that in this instance alone.
+        if marked && convertsAsWritten(conversion), let to = castTo(conversion) as? NamedTypeSymbol, to.typeKind == .Enum, core.isInteger(sub(conversion.operand.type)) {
             return ExpressionCase(caseOfInteger(conversion, to))
         }
 
@@ -932,8 +973,8 @@ extension FunctionLowering {
                 erasable = existential.metatypeOf == none
             } else if let named = erasedTo as? NamedTypeSymbol {
                 erasable = named.typeKind != .Protocol
-            } else if erasedTo is ArrayTypeSymbol || erasedTo is TupleTypeSymbol || erasedTo is OptionalTypeSymbol {
-                // One made of type parameters is 'opaqueHeldCast''s, below.
+            } else if FunctionLowering.isOwnTypeAlone(erasedTo) || erasedTo is OptionalTypeSymbol || StructuralUnionTypeSymbol.of(erasedTo) != none {
+                // One made of type parameters is 'opaqueCast''s, below.
                 erasable = !SilGen.mentions(erasedTo, metadataParameters())
             }
 
@@ -968,9 +1009,9 @@ extension FunctionLowering {
             return ExpressionCase(knownCast(conversion))
         }
 
-        // 'x as! C.Index' in unspecialised code, between two types only their metadata knows.
-        if marked && !(sub(conversion.type) is OptionalTypeSymbol) && isOpaqueHere(conversion.operand.type) && isOpaqueHere(conversion.type) {
-            return ExpressionCase(opaqueForcedCast(conversion))
+        // 'x as! C.Index' and 'x as? U' in unspecialised code, between two types only their metadata knows.
+        if marked && isOpaqueHere(conversion.operand.type) && isOpaqueHere(castTo(conversion)) {
+            return ExpressionCase(opaqueCast(conversion))
         }
 
         // 'elements as? Element[]' there, of a value only its metadata knows.
@@ -982,7 +1023,7 @@ extension FunctionLowering {
             }
 
             if heldKind && SilGen.mentions(castTo(conversion), metadataParameters()) {
-                return ExpressionCase(opaqueHeldCast(conversion))
+                return ExpressionCase(opaqueCast(conversion))
             }
         }
 
@@ -1271,7 +1312,7 @@ extension FunctionLowering {
             _ = unhold(given)
         }
 
-        return invoke(callee, thick.signature, arguments, &borrows, callNode.syntax, outs: outs)
+        return invoke(callee, thick.signature, arguments, &borrows, callNode.syntax, throwing: callNode.function.thrownType.map({ callNode.substitution.apply($0) }), outs: outs)
     }
 
     fn missing(_ node: BoundNode, _ what: String) -> SilValue? {
@@ -1725,7 +1766,7 @@ extension FunctionLowering {
             }
 
             if let holder = member.receiver, sub(holder.type) is ExistentialTypeSymbol {
-                return isRequirementOf(holder, SilGen.setterSlot(member.field))
+                return isRequirementOf(holder, SilGen.setterSlot(member.field)) || setsByExtension(holder, member.field)
             }
 
             if member.field.isComputed {
@@ -1884,8 +1925,10 @@ extension FunctionLowering {
         }
 
         // 'shape.size = v' through 'any Sized': the setter's slot, given
-        // the box where the existential keeps it.
-        if let throughExistential = assigning.target as? BoundFieldAccess, let existentialHolder = throughExistential.receiver, sub(existentialHolder.type) is ExistentialTypeSymbol {
+        // the box where the existential keeps it. One an extension of the
+        // protocol adds has no slot, and is called as any setter is, below.
+        if let throughExistential = assigning.target as? BoundFieldAccess, let existentialHolder = throughExistential.receiver, sub(existentialHolder.type) is ExistentialTypeSymbol,
+            !setsByExtension(existentialHolder, throughExistential.field) {
             if existentialCall(existentialHolder, SilGen.setterSlot(throughExistential.field), [assigning.value], assigning) == none {
                 return none
             }
@@ -1895,7 +1938,7 @@ extension FunctionLowering {
 
         // 't.fahrenheit = v': a call to the property's setter, which takes
         // the receiver where it is, as a subscript's does.
-        if let property = assigning.target as? BoundFieldAccess, property.field.isComputed, property.receiver == none || !(sub(property.receiver!.type) is ExistentialTypeSymbol) {
+        if let property = assigning.target as? BoundFieldAccess, property.field.isComputed {
             guard let setter = generator.setterOf(property.field) else {
                 return missing(assigning, "storing to the property '\(property.field.name)'")
             }
@@ -2224,7 +2267,7 @@ extension FunctionLowering {
         if let named = place {
             if isShared(named) {
                 if passesCopy(lowerType(named.type), type, isAnyones(named)) {
-                    return copied(named)
+                    return endedAfter(copied(named), type, &borrows)
                 }
 
                 let referred = referenceTo(named)
@@ -2235,9 +2278,13 @@ extension FunctionLowering {
                 return referred
             }
 
+            copiedSlot = none
             let referred = expression(argument)
             if let place = referred, place.type is AddressType {
                 beginAccess(place, modify: false, &borrows)
+                if place === copiedSlot {
+                    return endedAfter(place, type, &borrows)
+                }
             }
 
             return referred
@@ -2252,7 +2299,7 @@ extension FunctionLowering {
             if passesCopy(address.pointee, type, refersToAnyones) {
                 let slot = newSlot(address.pointee, none)
                 store(emit(LoadInst(reference)), slot)
-                return slot
+                return endedAfter(slot, type, &borrows)
             }
 
             borrows.append(AccessMarker(reference, false))
@@ -2313,7 +2360,50 @@ extension FunctionLowering {
 
         let slot = newSlot(value.type, name)
         store(value, slot)
+        copiedSlot = slot
         return slot
+    }
+
+    /// The slot of a copy that a call of the type is given a reference to:
+    /// emptied as the call returns or throws, where nothing it gives may
+    /// refer into the copy (#2155). Kept till the function returned, it
+    /// shared the array it holds, which the next change then copied whole.
+    /// It is the scope's until then, for what is evaluated before the call
+    /// may leave.
+    fn endedAfter(_ copy: SilValue?, _ type: FunctionType, _ borrows: inout SilValue[]) -> SilValue? {
+        guard let slot = copy as? AllocStackInst, !slot.elementType.isTrivial, !FunctionLowering.keepsReferences(type) else {
+            return copy
+        }
+
+        endsWithScope(slot)
+        borrows.append(WriteBack({
+            self.leaveScope(slot)
+            _ = self.emit(DestroyAddrInst(slot))
+        }))
+
+        return slot
+    }
+
+    /// Takes a slot out of the innermost scope, where it is that one's to
+    /// end: whether it was.
+    @discardable
+    fn leaveScope(_ slot: AllocStackInst) -> Bool {
+        let at = scopes.last.flatMap({ cleanups in
+            cleanups.lastIndex(where: { cleanup in
+                if case .Slot(let other) = cleanup {
+                    return other === slot
+                }
+
+                return false
+            })
+        })
+
+        guard let found = at else {
+            return false
+        }
+
+        scopes[scopes.count - 1].remove(at: found)
+        return true
     }
 
     /// 'move x': a local's value taken out of its slot; anything else is already a value of its own.
@@ -2518,6 +2608,11 @@ extension FunctionLowering {
         // with another field of it inout may be in progress.
         if selfBox != none && FunctionLowering.selfPart(access), let shared = place(access) {
             return readField(shared, access)
+        }
+
+        // So of a variable closures share, in its box (#2120).
+        if let read = readInBox(access) {
+            return read
         }
 
         // A field of something in memory, read without copying the whole of it.
@@ -2823,6 +2918,13 @@ extension FunctionLowering {
         return evaluate()
     }
 
+    /// Whether a property of an existential's value is set by a setter that
+    /// an extension of the protocol gives it, and is no requirement: 'call'
+    /// opens the existential for it, as for a mutating method (#4697).
+    fn setsByExtension(_ holder: BoundExpression, _ field: FieldSymbol) -> Bool {
+        return field.isComputed && !isRequirementOf(holder, SilGen.setterSlot(field)) && generator.setterOf(field) != none
+    }
+
     /// A call to a property's setter, on its receiver — 'self' when it is written bare.
     fn setterCall(_ property: BoundFieldAccess, _ setter: FunctionSymbol, _ value: BoundExpression, _ syntax: SyntaxNode) -> BoundCall {
         var receiver = property.receiver
@@ -2940,7 +3042,7 @@ extension FunctionLowering {
 
         // Part of a computed or observed property: 'h.c.n = 7',
         // 'h.c.bump()', '&h.c', '&T.count'.
-        if let computed = target as? BoundFieldAccess, computed.field.isComputed, computed.receiver == none || !(sub(computed.receiver!.type) is ExistentialTypeSymbol),
+        if let computed = target as? BoundFieldAccess, computed.field.isComputed,
             let setter = generator.setterOf(computed.field) {
             return readForWriteBack(computed, setter, &borrows)
         }

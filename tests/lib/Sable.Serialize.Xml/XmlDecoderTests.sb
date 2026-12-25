@@ -130,7 +130,7 @@ fn textIsReadAsTheReaderReadsIt() {
     expect(try! r.field("c").decodeString() == "a<b\nc")
     expect(try! r.field("m").decodeString() == "  m ")
     expect(try! r.field("l").decodeString() == "x\ny")
-    expect(try! r.field("d").field("#text").decodeString() == "abc")
+    expect(try! r.field("d").field("#text").decodeString() == "ac")
     expect(failure({ _ = try r.field("d").decodeString() }) == "$.d: expected text, found elements")
 }
 
@@ -177,8 +177,6 @@ fn attributesAndTextMayFollowElements() {
     try! late.encodeField("d")
     try! late.encodeInt(2)
     try! late.endStruct()
-    try! late.encodeField("@a")
-    try! late.encodeString("x")
     try! late.encodeField("@b")
     try! late.encodeFloat(1e-7)
     try! late.encodeField("@a")
@@ -188,7 +186,7 @@ fn attributesAndTextMayFollowElements() {
     try! late.encodeField("e")
     try! late.encodeFloat(1e20)
     try! late.endStruct()
-    expect(try! late.text() == "<s a=\"y > z\" b=\"1E-07\"><c>\n  <d>2</d>\n </c>t<e>1E+20</e></s>")
+    expect(try! late.text() == "<s b=\"1E-07\" a=\"y > z\"><c>\n  <d>2</d>\n </c>t<e>1E+20</e></s>")
     let writer = XmlWriter(XmlPrintOptions(indent: " "))
     try! writer.startElement("a")
     try! writer.comment("c")
@@ -200,4 +198,47 @@ fn attributesAndTextMayFollowElements() {
     try! writer.text("t")
     try! writer.endElement()
     expect(try! writer.finish() == "<a><!--c--><b q=\"1>2\"><![CDATA[x]]></b><?p?>t</a>")
+}
+
+@derive(Serializable)
+struct NamedTwice {
+    var id: Int
+    var role: String
+}
+
+@test
+fn anElementNamedTwiceIsTheLastHoweverItIsRead() throws {
+    let text = "<p><id>1</id><role>user</role><x:role xmlns:x='urn:x'>admin</x:role></p>"
+    expect(try Xml.decode(NamedTwice.self, from: text).role == "admin")
+    expect(try Xml.decode([String: String].self, from: text) == ["id": "1", "role": "admin"])
+}
+
+@derive(Serializable)
+struct MapsHeld {
+    var sure: [String: Int]
+    var maybe: [String: Int]?
+}
+
+// A nil element is no map, as it is no array: only an optional is none.
+@test
+fn aNilMapIsNoEmptyMap() throws {
+    let nil = "xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance' xsi:nil='true'"
+    fn why(_ read: () throws -> Void) -> String {
+        do {
+            try read()
+        } catch {
+            return error.description()
+        }
+
+        return "read"
+    }
+
+    let map = why { _ = try Xml.decode([String: Int].self, from: "<m \(nil)/>") }
+    let array = why { _ = try Xml.decode(Int[].self, from: "<m \(nil)/>") }
+    assertEqual(map.replacing("a map", with: "a sequence"), array)
+    expect(map.contains("found nil"), map)
+    expect(try Xml.decode([String: Int]?.self, from: "<m \(nil)/>") == none)
+    expect(try Xml.decode([String: Int].self, from: "<m/>").isEmpty)
+    expect(try Xml.decode(MapsHeld.self, from: "<s><sure><a>1</a></sure><maybe \(nil)/></s>").maybe == none)
+    expect(why { _ = try Xml.decode(MapsHeld.self, from: "<s><sure \(nil)/></s>") }.contains("sure"))
 }

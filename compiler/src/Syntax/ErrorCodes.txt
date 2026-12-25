@@ -65,12 +65,13 @@ ERR_TypealiasIsAlias = 1012
 ERR_RefIsReferenceType = 1013
 ERR_AttributeOnParameterType = 1014
 ERR_CaptureListInsideBraces = 1015
-ERR_ModifierOnLocalDeclaration = 1016
+ERR_ModifierDoesNotApply = 1016
 ERR_KeywordAsName = 1017
 ERR_ModifierBeforeParameterName = 1018
 ERR_SealedIsFinal = 1019
 ERR_ClosureOpensBody = 1020
 ERR_NoIncrementOperator = 1021
+ERR_TypeParameterDefault = 1022
 
 // ---- Name resolution (S2000-S2999) -----------------------------------
 ERR_DuplicateDeclaration = 2000
@@ -86,6 +87,7 @@ ERR_TopLevelCodeBesideMain = 2009
 ERR_LocalOfTopLevelCode = 2010
 // A type and a module of the program have one full name (#2143).
 ERR_TypeNamedAsModule = 2011
+ERR_ReservedModuleName = 2012
 ERR_ModuleInTwoPackages = 2090
 
 // ---- Types (S3000-S3999) ---------------------------------------------
@@ -264,6 +266,8 @@ ERR_ForeignPointerNotUnsafe = 3225
 ERR_CFunctionCaptures = 3226
 // A 'CStr' lent for a call, given out of it or kept (S3227).
 ERR_LentCStringKept = 3227
+// A C callback's closure with no parameter for the context (S3228).
+ERR_CallbackWithoutContext = 3228
 
 // ---- Source generators (S3230-S3239): docs/08.
 ERR_GeneratorRule = 3230
@@ -341,6 +345,7 @@ ERR_YieldOutsideGenerator = 3480
 ERR_YieldInDefer = 3481
 ERR_ReturnValueInGenerator = 3482
 ERR_InoutParameterInGenerator = 3483
+ERR_AwaitInGeneratorDefer = 3484
 
 // A type declared ': PlainData' that is not its bytes alone (S3490).
 ERR_DeclaredPlainDataIsNot = 3490
@@ -370,6 +375,8 @@ ERR_EndlessConformance = 3671
 // A member of an extension whose module the file does not import (#992).
 ERR_MemberNotImported = 3672
 ERR_StaticSubscriptInProtocol = 3673
+// A 'deinit' in a type whose values do not end once, where one runs (#2204).
+ERR_DeinitNeverRuns = 3674
 // '#embed': what it names cannot be read, or is named wrongly (S3690, #496).
 ERR_Embed = 3690
 

@@ -110,15 +110,22 @@ extension UserManager {
         return PasskeyRequestOptions { challenge: newPasskeyChallenge("PasskeyAssertion"), relyingParty: site, allowCredentials: allowed }
     }
 
-    /// The user of the passkey signed in by the assertion: `Success`, with
-    /// the passkey's count and time of use saved, and no second factor
-    /// asked for, a passkey being two; `LockedOut` and `NotAllowed` as for
-    /// a password; `Failed` for an assertion of a challenge not of
+    /// The user of the passkey signed in by the assertion, the passkey's
+    /// count and time of use saved. One whose authenticator verified the
+    /// user (by a PIN or a fingerprint) is two factors: `Success`, and no
+    /// other asked for. One where the user was only present is one, what
+    /// they have, and counts as a password does: `Success` for a user of no
+    /// second factor, and `RequiresTwoFactor` for one of a second. A site
+    /// that wants every passkey to be two sets the relying party's
+    /// `userVerification` to `.Required`, which refuses the others.
+    /// `Failed` for an assertion of a challenge not of
     /// `passkeyRequestOptions`, of a credential no user has, of another
-    /// user's handle, or one the relying party refuses. Throws
-    /// `ChallengeUsed` for an assertion of a challenge someone signed in
-    /// by: one replayed, say. A failure does not count to a lockout: anyone
-    /// can send one of a credential's id.
+    /// user's handle, or one the relying party refuses, whatever the state
+    /// of the account: `LockedOut` and `NotAllowed`, as for a password, are
+    /// for whoever has the passkey alone. Throws `ChallengeUsed` for an
+    /// assertion of a challenge someone signed in by: one replayed, say. A
+    /// failure does not count to a lockout: anyone can send one of a
+    /// credential's id.
     public fn signIn(passkey assertion: PasskeyAssertion) async throws(IdentityError) -> SignInResult {
         let site = relyingPartyOrTrap()
         guard let challenge = try await passkeyChallenge(assertion.clientDataJson, "PasskeyAssertion") else {
@@ -135,10 +142,7 @@ extension UserManager {
             }
         }
 
-        if let refused = refusal(user) {
-            return refused
-        }
-
+        let now = now
         var used: Passkey? = none
         do {
             used = try site.verifyAssertion(assertion, of: user.passkey(assertion.credentialId)!, challenge: challenge, at: now)
@@ -146,15 +150,42 @@ extension UserManager {
             return .Failed
         }
 
-        try await takeChallenge(challenge, of: user, lifetime: site.timeout)
-        var changed = user
-        for i in 0..<changed.passkeys.count {
-            if changed.passkeys[i].credentialId == assertion.credentialId {
-                changed.passkeys[i] = used!
-            }
+        // Only whoever has the key is told the state of the account.
+        if let refused = refusal(user) {
+            return refused
         }
 
-        return try await succeeded(try await save(changed))
+        try await takeChallenge(challenge, of: user, lifetime: site.timeout)
+        let changed = try await saving(user) { current in
+            if current.concurrencyStamp != user.concurrencyStamp {
+                // Changed meanwhile: the passkey may have been used, and its
+                // count gone past this one's, or taken away.
+                guard let passkey = current.passkey(assertion.credentialId) else {
+                    return none
+                }
+
+                do {
+                    used = try site.verifyAssertion(assertion, of: passkey, challenge: challenge, at: now)
+                } catch {
+                    return none
+                }
+            }
+
+            var changed = current
+            for i in 0..<changed.passkeys.count {
+                if changed.passkeys[i].credentialId == assertion.credentialId {
+                    changed.passkeys[i] = used!
+                }
+            }
+
+            return changed
+        }
+
+        guard let saved = changed else {
+            return .Failed
+        }
+
+        return try await succeeded(saved, asksSecondFactor: !used!.isUserVerified) { $0.securityStamp == saved.securityStamp }
     }
 
     fn relyingPartyOrTrap() -> RelyingParty {
