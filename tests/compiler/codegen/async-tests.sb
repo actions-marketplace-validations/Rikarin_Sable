@@ -763,7 +763,7 @@ fn main() {
 //@ view: grep allocations|frame chunks
 //=== an-awaits-frame-is-on-the-slab-in-the-ir
 //@ source: an-await-chain-of-10-rounds
-//@ run: dump ir --function Test.chain --function Test.chain$resume
+//@ run: dump ir --target x86_64-unknown-linux-gnu --function Test.chain --function Test.chain$resume
 //@ view: grep ^define|@sable_frame_alloc\(|@sable_alloc\(|@malloc\(|@calloc\(
 //=== a-unit-value-is-held-across-an-await-optimized
 //@ run: run -O2
@@ -1322,7 +1322,7 @@ actor Counter {
 }
 @MainActor class Screen {
     var drawn = 0
-    nonisolated init() { }
+    init() { }
     async fn draw() -> Int { drawn += 1; await Task.yield(); return drawn }
     async fn all() -> Int { let d = draw; _ = await d(); return await d() }
 }
