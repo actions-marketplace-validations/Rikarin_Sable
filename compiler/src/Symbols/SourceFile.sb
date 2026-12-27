@@ -39,6 +39,7 @@ public final class SourceFile: Hashable {
     let treeKnown: OnceCell<SyntaxTree> = OnceCell()
     let headerKnown: OnceCell<SourceHeader> = OnceCell()
     let offsetsKnown: OnceCell<Utf16Offsets> = OnceCell()
+    let linesKnown: OnceCell<SourceLines> = OnceCell()
 
     /// The package it belongs to, when it is a package's.
     public let packageName: String?
@@ -60,6 +61,11 @@ public final class SourceFile: Hashable {
     /// its package's own (PathBounds); none for the user's own.
     public let embedsWithin: PathBounds?
 
+    /// Whether it is of a package from a registry or from git. What such a
+    /// file warns of is neither said nor counted: who builds it can do
+    /// nothing about it, and a build that finds it compiled does not know.
+    public var isFetched: Bool => embedsWithin?.isFetched ?? false
+
     /// Whether its text is another unit's interface (InterfaceFile): the
     /// file with each body other units do not see blanked, an expression
     /// body made '0'. Such a body is not the function's, and is never
@@ -77,6 +83,9 @@ public final class SourceFile: Hashable {
 
     /// Its offsets in UTF-16 units and back.
     var offsets: Utf16Offsets => offsetsKnown.getOrInit { Utf16Offsets(text) }
+
+    /// Where its lines start, found once for all that is said of it.
+    public var lines: SourceLines => linesKnown.getOrInit { SourceLines(text) }
 
     public init(_ path: String, _ parsed: ParsedFile, packageName: String? = none, workspace: String? = none, directory: String? = none, embedsWithin: PathBounds? = none, bodiesBlanked: Bool = false, embedded: String = "") {
         serial = SourceFile.made.add(1) + 1

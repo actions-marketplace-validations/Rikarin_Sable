@@ -5,15 +5,14 @@
 # (allocations, bytes, retains, releases, instructions, or * for all) and the
 # reason. A line is for the change that needs it: once that change is the
 # base, it holds nothing, and the next change removes it.
-library/local-stream	allocations	once a listener, on Windows: the lock its accepting tasks take turns by, and what says to clients whether it listens (#4058, #4057)
-library/local-stream	bytes	once a listener, on Windows: the lock its accepting tasks take turns by, and what says to clients whether it listens (#4058, #4057)
-library/local-stream	retains	once a listener, on Windows: the lock its accepting tasks take turns by, and what says to clients whether it listens (#4058, #4057)
-library/local-stream	releases	once a listener, on Windows: the lock its accepting tasks take turns by, and what says to clients whether it listens (#4058, #4057)
-library/validate	bytes	a failure has the path of the keys that were sent beside that of the fields: 32 bytes a failure (#4219)
-library/http-client	allocations	one a client: the sleep of what closes its idle connections keeps no program going once main has returned (#3996)
-library/http-client	bytes	one a client: the sleep of what closes its idle connections keeps no program going once main has returned (#3996)
-library/http-client	retains	one a client: the sleep of what closes its idle connections keeps no program going once main has returned (#3996)
-library/http-client	releases	one a client: the sleep of what closes its idle connections keeps no program going once main has returned (#3996)
-library/data-rows	allocations	two a statement, whatever its rows: its columns are matched to the fields once, where each row did it (#3860)
-library/data-rows	bytes	320 bytes a statement, whatever its rows: its columns are matched to the fields once, where each row did it (#3860)
-library/cbor	bytes	32 to 128 bytes a document: a reader knows which part of a buffer it reads, and copies none of it
+library/matrix-invert	instructions	about 20 a matrix taken apart whose rotation nobody reads, as here: whether its axes are at right angles, which decides whether it has parts at all (#4066); where the rotation is read it takes fewer
+library/sparse-conjugate-gradient	retains	one a solve: the product b − Ax of the solution, which the report's residual is of now (#4095)
+library/sparse-conjugate-gradient	releases	one a solve: the product b − Ax of the solution, which the report's residual is of now (#4095)
+library/sparse-least-squares	instructions	one product more where a solve of 28 iterations takes 57: b − Ax of the solution, which the report's residual is of now (#4095)
+library/sparse-least-squares	retains	two a solve: the product b − Ax of the solution, which the report's residual is of now (#4095)
+library/sparse-least-squares	releases	two a solve: the product b − Ax of the solution, which the report's residual is of now (#4095)
+library/webp-encode-lossy	instructions	an alpha gradient has predictors chosen for it, which make 98 bytes of it where 644 were (#6442); allocations are fewer
+library/webp-encode	allocations	a photograph has more backward references and groups of prefix codes, which make it 10% smaller, 179,904 bytes for 199,182 (#6450)
+library/webp-encode	bytes	a photograph has more backward references and groups of prefix codes, which make it 10% smaller, 179,904 bytes for 199,182 (#6450)
+library/webp-encode	retains	a photograph has more backward references and groups of prefix codes, which make it 10% smaller, 179,904 bytes for 199,182 (#6450)
+library/webp-encode	releases	a photograph has more backward references and groups of prefix codes, which make it 10% smaller, 179,904 bytes for 199,182 (#6450)

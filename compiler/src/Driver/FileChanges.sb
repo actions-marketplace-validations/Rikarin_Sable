@@ -4,6 +4,7 @@ module Main
 // text is written beside its file first, and the files are replaced only
 // once all are written.
 
+import Compiler.CodeGen
 import Sable.IO
 import Sable.Text
 
@@ -100,12 +101,16 @@ struct FileChanges {
     /// The text put in the place of one file at once, or a new one made: who
     /// reads it meanwhile, or after this program was ended in between, has
     /// the old text or the new one. A link stays, and the file it leads to
-    /// has the text.
+    /// has the text. What is no file, as /dev/stdout, is written to.
     static fn write(_ path: String, _ text: String) throws(FileChangesError) {
         try FileChanges.attempt(path) { () throws(IoError) in
             var target = path
             if let there = try? File.metadata(path, followLinks: false) {
                 target = try FileChanges.writable(path, there)
+                if try File.metadata(target).kind != .File {
+                    try File.write(target, text)
+                    return
+                }
             }
 
             try File.replaceContents(target, text)
@@ -213,12 +218,7 @@ struct FileChanges {
             try work()
         } catch {
             // What names the file is said by who reports it.
-            let reason = match error {
-                case .PermissionDenied(_) => "permission denied"
-                default                   => error.description()
-            }
-
-            throw FileChangesError(path: path, reason: reason)
+            throw FileChangesError(path: path, reason: ErrorText.reason(error))
         }
     }
 }

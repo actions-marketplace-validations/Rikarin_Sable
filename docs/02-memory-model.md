@@ -106,6 +106,15 @@ Header layout (64-bit):
 16 bytes. Swift's is 16. .NET's is 16 (sync block + MT pointer). This is the
 price of identity and it is not negotiable if you want reflection and weak refs.
 
+An object has at most 2 147 483 647 strong references. A retain does not look
+whether it goes past that: one more instruction for each is 1 to 3 % of what a
+program that walks a tree of objects runs, and so many references are 16 GiB of
+memory on a 64-bit system. What holds an object without a reference in memory,
+`Unmanaged.passRetained` and `retain`, does look, and a `weak` or `unowned`
+reference read past the limit traps too: "an object has too many references". A
+program that comes to 32 GiB of references to one object, none of those among
+them, wraps the count, and the object may be destroyed in use.
+
 **`Self` in a static function** of a class that is not `final` is the class
 the function is called through. There is no object to ask, so a static
 function, or a static property only read, whose result or body says `Self` is
@@ -382,14 +391,17 @@ pattern, `case (let f, Point { x: 7, y })`, its names having copies; a
 `@noncopy` struct's fields, an array's elements and what an `indirect` case
 holds stay in it, and a pattern that would take one out says so (S3058).
 A union or an optional that the function is only lent, a parameter, `self`, an
-`inout` one, or a stored field or a tuple's element of a place, is asked by
+`inout` one, what a reference refers to, or a stored field or a tuple's element
+of a place, is asked by
 `match`, `if case`, `if let` and `while let` where it is: a name binds what it
 holds to read it, and nothing is taken. The place may be given another value
 meanwhile, `s = .Closed` in the arm, once no name that is lent part of the old
 one is used after it (S3062).
 `move t.0` takes one element, and the others stay usable. `t.0.n` and
 `look(t.0)` only borrow, as `for (f, n) in files` does of an array's elements.
-A class and a closure share theirs, so it is lent out of them and never taken.
+A class and a closure share theirs, so it is lent out of them and never taken:
+an optional field gives its value away with `file.take()`, which leaves none
+there, or `file.replace(with: other)`.
 An `any P` may be copied, and what it holds with it, so a `@noncopy` value
 cannot be one, nor an `any Error`; a `some P` can have it. A test only borrows:
 `f is any P` and `f is P` answer whether `f`'s type conforms, and `f` keeps its
@@ -403,9 +415,12 @@ gives out an element the array keeps (`first`, `filter`, `sorted`, `toArray`,
 ...) is an error where it is used (S3058); `removeLast()` and `remove(at:)` take
 an element out. Those that put them in another place move them, and destroy
 none: `swapAt`, `reverse`, `rotate`, `insert(_:at:)`, which takes the element it
-is given, and `sort`, which compares the elements where they are and moves them
-once their order is known, so a comparison that throws leaves the array as it
-was.
+is given, `shrinkToFit()`, `makeHeap`, `pushHeap`, `popHeap`, `selectNth` and
+`partialSort`, and `sort`, which compares the elements where they are and moves
+them once their order is known, so a comparison that throws leaves the array as
+it was. `drain(_:)` moves a range out, into the array it gives, and
+`removeAll(where:)`, `retain(where:)` and `replaceSubrange(_:with:)`, which moves
+the elements of the array it is given in, end those they take out.
 
 A slice of them, `files[0..<2]`, may be kept, read, gone over and copied: it
 shares the array's buffer, and the elements end once, with whichever of the two
@@ -491,8 +506,10 @@ A `@noncopy` parameter taken the ordinary way, and the `self` of a member that
 changes nothing, are borrowed, and a closure that does not escape, or a local
 function, reads them where they are, without a copy or a count: `precondition`'s
 message, `[1, 2].map { world.read($0) }`, an `async` closure that is awaited
-there. It may not move or change them, and one that may outlive the call may
-not capture them (S3058).
+there. So may one within a closure that is kept, of what that closure's own call
+is lent: `encode = { world, list in list.map { world.read($0) } }`. It may not
+move or change them, and one that may outlive the call may not capture them
+(S3058).
 
 ### Exclusivity
 
@@ -538,6 +555,29 @@ what it is given. An object is a place apart from the variable it is found by:
 `b` the object it was; `with(&b.items) { b = Box() }` is refused. What a method
 the closure calls does to the object is checked as it runs.
 
+A reference beside what a call changes is held to the same. Where it is to is
+known of one made by `&` of a variable or a part of one, and of a `let` of it, so
+`let r = &xs; replace(&xs, r)` and `replace(&xs) { r = [] }` are **refused**
+(S3062), as `replace(&xs, xs)` is; two variables, or two fields, need nothing.
+Where it is to is not known of one that a function, a property or a subscript
+gave, or that was in a field, a tuple, an optional or a `var`: it may be to a
+global the call changes, whether the call is given that `inout` or names it
+itself. What such a reference is to is **copied** for the call
+(`replace(&Shared.names, place())`), so the callee reads what was there as the
+call began. Nothing `@noncopy` is copied, nor what the call may give a
+reference to: that is lent as it is, and the call **traps** with "overlapping
+accesses to the same storage" where it overlaps what the call is given to
+change. So does one that a closure given to the call uses through such a
+reference. These compare two addresses, only where the types allow an overlap,
+in every build. What is lent so also counts as read until the call ends, as
+`f(Files.open)` does, for a call that changes the global by its own name.
+
+A closure given to a call that changes a global by its name, with no reference,
+while the call is given that global `inout`, is checked as it runs, as any
+access is: it traps where the build has the checks. Where it has not, what the
+call was lent is kept until it ends, so what it read before the change stays
+what it was.
+
 **When a place is evaluated.** What is written is evaluated from left to right,
 each part once, and an access begins after all of it:
 
@@ -552,9 +592,15 @@ each part once, and an access begins after all of it:
    index out of range trap here, once the arguments are evaluated.
 3. The call runs, and the accesses end.
 
+A subscript that is read is such a call, and its base a value: in `items[f()]`
+`items` is read before `f` is called. Where `f` adds to that array, or stores in
+it, the element is that of the array as it was, and the index of the one just
+added traps. `let i = f()` on a line before reads the new one.
+
 An assignment is the same: the target's objects and indices, the right side,
 then the place, which is stored to. A compound one reads the place after the
-right side as well.
+right side as well. So `items[f()] = x` and `items[f()] += 1`, whose target is a
+place, find the element in the array that `f` leaves.
 
 A place reached through `?.` is asked for its value before anything after the
 `?.` is evaluated: `o?.give(f())` and `d[k]?.append(f())` do not call `f` where
@@ -935,6 +981,11 @@ change in place keeps every reference in the block leading where it did, and
 traps where the value one leads to is replaced; an array that grows, or a
 string assigned, does not replace the struct it is the first field of.
 
+The offset is signed, so one of `<u32>` reaches 2 GiB either way, one of
+`<u16>` 32 KiB and one of `<u8>` 127 bytes on and 128 back. Setting a reference
+to a value farther away, or a change that moves its value so far, traps ("a
+relative reference does not fit its width").
+
 ### Zero-copy serialization
 
 ```sable
@@ -1103,11 +1154,16 @@ each point, and `points.bytes` its `U8[:]`: a slice, the buffer held as any
 slice holds it, its run's start and count measured in the other stride.
 Nothing is copied, either way; the run must be a whole number of the other
 type's values, from a multiple of its stride in the buffer, or the view
-traps. Because neither type has a byte that is no one's or a pattern of
-bits that is no value, every read through the view is of a value, and every
-write leaves the other type's values whole. A buffer gives up its storage
-to an array of another type only where their elements are as large: its
-room is counted in its own elements.
+traps. An address that is not aligned for the other type is never read as
+one that is (#6366): the bytes of an inline array lent, of a string or of a
+small block of the heap that lie so are copied to a buffer that is aligned,
+the one case with a copy, which a write is stored back from as from any view
+given back; C's memory (`withForeignArray`, `init(adopting:)`), where the
+writes must go, traps. Because neither type has a byte that is no one's or
+a pattern of bits that is no value, every read through the view is of a
+value, and every write leaves the other type's values whole. A buffer gives
+up its storage to an array of another type only where their elements are as
+large: its room is counted in its own elements.
 
 The same view of a place, `points.reinterpreted(as: F32.self)[i] = v` or
 `&points.reinterpreted(as: F32.self)` passed inout, changes the elements
@@ -1271,8 +1327,10 @@ built; after every pass, so nothing is stored later):
   is shared, as another thread may come by it. A `var` that a scope's thread
   changes is in a box, shared as the thread is given it, so what either stores
   there is; the compiler holds that only one uses it at a time. A parallel
-  loop reads an array's elements by their address, so the array is not shared
-  for it, and what the elements hold is, before the loop begins.
+  loop reads an array's elements by their address, and what they hold is
+  shared before the loop begins: each time, of up to 1,024 elements, and of
+  more the array is, once, so that the next loop finds it done. Elements that
+  hold nothing leave the array as it was.
 - *C*, which may call Sable on a thread of its own: what it is given to call
   there — a `CCallback`'s captures, and the globals — is shared as it is given
   (docs/06, "Calling C"). A closure lent to it for a call is called on the

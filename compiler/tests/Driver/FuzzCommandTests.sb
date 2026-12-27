@@ -18,6 +18,7 @@ import Compiler.SIL
 import Compiler.Symbols
 import Compiler.Syntax
 import Sable.Collections
+import Sable.Concurrency
 import Sable.IO
 import Sable.Process
 import Sable.Syntax
@@ -193,6 +194,23 @@ fn whatClangIsAskedFor() {
     expect(FuzzBuild.shim.contains("getenv(\"SABLE_FUZZ_TARGET\")"))
 }
 
+/// Windows gives a program the names of files in UTF-8 for its manifest
+/// (#6367): a resource of type 24 after the empty one a file starts with,
+/// each header of 32 bytes, and its size a multiple of 4.
+@test
+fn aFuzzBuildsManifestIsAResourceFile() {
+    let file = FuzzBuild.windowsManifest()
+    expect(file.count % 4 == 0)
+    expect(file[0..<16].toArray() == [0, 0, 0, 0, 32, 0, 0, 0, 0xff, 0xff, 0, 0, 0xff, 0xff, 0, 0])
+    expect(file[36..<48].toArray() == [32, 0, 0, 0, 0xff, 0xff, 24, 0, 0xff, 0xff, 1, 0])
+    let text = String.fromUtf8Lossy(file[64..<file.count].toArray())
+    let size = Int(file[32]) + Int(file[33]) * 256
+    expect(64 + (size + 3) / 4 * 4 == file.count, "\(size) of \(file.count)")
+    expect(text.contains(">UTF-8</activeCodePage>"))
+    let arguments = FuzzBuild.arguments("h.o", "rt.c", "fuzz.c", "out", .Replay, .host, manifest: "fuzz.res")
+    expect(arguments.contains("fuzz.res"))
+}
+
 /// A build script that writes another library of the same name changes only
 /// the hash of what is linked (#2373).
 @test
@@ -285,7 +303,7 @@ fn theHarnessIsCompiledInParts() {
         expect(result.parts.contains(where: { $0.ir != none }) == (before == 0), "what is kept is not written again")
         let pool = CodegenPool(none)
         let compiler = PartsCompiler(context, FuzzBuild.harnessOptions, "program", "harness", pool, fuzzing: engine)
-        compiler.takeAll(result.parts, describers: result.describers)
+        compiler.takeAll(result.parts, registers: result.registers)
         expect(pool.finish() == none)
         expect(compiler.keys.count == result.parts.count)
         var instrumented = 0
@@ -455,6 +473,20 @@ fn howLongAgoAndForHowLong() throws {
     expect([0, 999, 1000, 1204567].map({ FuzzCommand.grouped($0) }) == ["0", "999", "1,000", "1,204,567"])
 }
 
+/// The clock of a run whose input hangs: its time is up once the program has
+/// said, by making the file, that it hangs, however long that took to come.
+struct UntilHanging: Clock {
+    let file: String
+
+    public fn now() -> Instant => MonotonicClock().now()
+
+    public fn sleep(until deadline: Instant) async throws(CancellationError) {
+        while !File.exists(file) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+}
+
 /// '--clean --fixed' (#1003) with the replay build's own 'main', around a
 /// target in C, so that it is tried where no fuzz build is made: what fails
 /// or hangs stays, with one whose minimized copy fails; of the two of one
@@ -464,6 +496,7 @@ fn onlyWhatPassesNowIsCleared() throws {
     try skip(if: !NativeBuild.isAvailable(), "no clang to build the target with")
     try withTemporaryDirectory({ root in
         let source = Path.join(root, "replay.c")
+        let hanging = Path.join(root, "hanging")
         let program = Path.join(root, "replay" + NativeTarget.host.executableSuffix)
         try File.write(source, FuzzBuild.shim + """
             static char given[16];
@@ -473,6 +506,7 @@ fn onlyWhatPassesNowIsCleared() throws {
             void sable_harness_fuzz_run(int64_t target) {
                 given[count] = 0;
                 if (given[0] == 'F' && target == 3) { fprintf(stderr, "fatal error: found it\\n"); exit(134); }
+                if (given[0] == 'H') { fclose(fopen("\(hanging.replacing("\\", with: "/"))", "wb")); }
                 while (given[0] == 'H') { }
             }
 
@@ -494,7 +528,7 @@ fn onlyWhatPassesNowIsCleared() throws {
             try File.write(Path.join(layout.crashes, name), text)
         }
 
-        FuzzCommand.cleanFixed(layout, program, .Replay, 3, ["-timeout=2"])
+        FuzzCommand.cleanFixed(layout, program, .Replay, 3, ["-timeout=2"], clock: UntilHanging(file: hanging))
         expect(fileNames(layout.savedCorpus()) == ["a", "crash-fixed", "crash-fixed-again", "crash-other.min"], "\(layout.savedCorpus())")
         expect(try File.read(Path.join(layout.corpus, "crash-fixed")) == "another")
         expect(try File.read(Path.join(layout.corpus, "crash-fixed-again")) == "fixed")

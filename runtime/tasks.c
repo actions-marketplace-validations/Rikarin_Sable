@@ -147,12 +147,19 @@ enum {
 
 // An actor's serial executor: three words at the end of the actor object.
 typedef struct SableExecutor {
-    uintptr_t inbox;          // tasks waiting, the latest first, with EXECUTOR_HELD
+    uintptr_t inbox;          // tasks waiting, the latest first, with EXECUTOR_HELD and EXECUTOR_RAISED
     struct SableTask *queue;  // tasks waiting, in turn order: the holder's alone
     uintptr_t holder;         // the task holding it, when known, with its band: what a waiter escalates
 } SableExecutor;
 
-enum { EXECUTOR_HELD = 1 };
+// In the inbox's low bits, a task's address having none: a task holds the
+// actor; and one that waits for it was escalated since, so that the holder
+// looks for it in the queue as it lets the actor go.
+enum { EXECUTOR_HELD = 1, EXECUTOR_RAISED = 2, EXECUTOR_BITS = EXECUTOR_HELD | EXECUTOR_RAISED };
+
+// In 'waiting_for', beside an actor's address: that it is one, not a task's;
+// and that the waiting task's escalation is at the actor, which has to stay.
+enum { WAITS_FOR_ACTOR = 1, WAITS_BUSY = 2 };
 
 // The main actor, as compiled code names it: an actor identity, not an object.
 #define MAIN_ACTOR ((void *)1)
@@ -174,7 +181,10 @@ typedef struct SableTask {
         struct SableTask *previous_waiter; // in a wait list
         struct SableTask *mail_tail;       // the first of its band in an actor's queue, and so in no list: the last of it there
     };
-    struct SableTask *waiting_on;    // the task it waits for, which its escalation reaches
+    union {                          // what its escalation reaches:
+        struct SableTask *waiting_on; // the task it waits for; read by task_awaited, as it may be
+        uintptr_t waiting_for;       // the actor it waits for, or is about to, with WAITS_FOR_ACTOR: whose holder it reaches
+    };
     struct SableTask *parent;        // NULL for a detached task, and for one that has finished, which its parent need not outlive
     struct SableTask *children;      // children, some finished, through 'next_sibling': pushed to without a lock
     struct SableTask *next_sibling;  // changed, once it is in the list, only under tree_lock
@@ -744,6 +754,12 @@ typedef struct Worker {
 static Turns main_turns; // the main thread's, with no pool
 static Worker *workers;
 static int worker_count = -1;        // -1 until the pool is started
+
+// The pool's workers: any thread may ask while another starts the pool.
+static inline int workers_running(void) {
+    return __atomic_load_n(&worker_count, __ATOMIC_ACQUIRE);
+}
+
 static _Thread_local Worker *current_worker;
 
 // Tasks made ready on the program's own thread while there is a pool: the
@@ -934,7 +950,7 @@ static void wake_reactor(void) {
 static void wake_main(void) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     // With no pool, the main thread may be the one in the reactor.
-    if (worker_count <= 0) {
+    if (workers_running() <= 0) {
         wake_reactor();
     }
 
@@ -1022,7 +1038,7 @@ static bool any_queued(void) {
         return true;
     }
 
-    for (int i = 0; i < worker_count; i++) {
+    for (int i = 0; i < workers_running(); i++) {
         if (own_queued(&workers[i]) > 0) {
             return true;
         }
@@ -1053,7 +1069,7 @@ static bool must_look(void) {
     }
 
     bool lone = false;
-    for (int i = 0; i < worker_count; i++) {
+    for (int i = 0; i < workers_running(); i++) {
         int64_t count = own_queued(&workers[i]);
         if (count > 1) {
             return true;
@@ -1155,7 +1171,7 @@ static void note_none(Worker *self) {
 // pool, the main thread.
 // Looked at after the task is queued, and a fence.
 static void wake_worker_fenced(void) {
-    if (worker_count <= 0) {
+    if (workers_running() <= 0) {
         wake_main();
         return;
     }
@@ -1265,7 +1281,7 @@ static SableTask *inject_take(int band, Worker *self) {
     spin_lock(&hot.inject_lock);
     SableTask *task = hot.inject_head[band];
     if (task != NULL) {
-        int64_t most = self != NULL ? hot.inject_count[band] / worker_count : 0;
+        int64_t most = self != NULL ? hot.inject_count[band] / workers_running() : 0;
         if (self != NULL && self->quick && most < QUICK_LEFT) {
             most = QUICK_LEFT;
         }
@@ -1393,7 +1409,7 @@ static void schedule_at(SableTask *task, bool behind, bool counted) {
     int band = band_of(__atomic_load_n(&task->priority, __ATOMIC_RELAXED));
     if (current_worker != NULL && !behind) {
         deque_push(&current_worker->queues[band], task);
-    } else if (on_main_thread && !behind && worker_count > 0) {
+    } else if (on_main_thread && !behind && workers_running() > 0) {
         // Before it is there: a worker may take it at once.
         if (!counted) {
             active_begin();
@@ -1584,8 +1600,8 @@ static SableTask *find_work(Worker *self, bool patient) {
             }
         }
 
-        for (int i = 1; task == NULL && self != NULL && i < worker_count; i++) {
-            Deque *queue = &workers[(self->index + i) % worker_count].queues[band];
+        for (int i = 1; task == NULL && self != NULL && i < workers_running(); i++) {
+            Deque *queue = &workers[(self->index + i) % workers_running()].queues[band];
             if (patient || deque_count(queue) > 1) {
                 task = deque_take(queue);
                 if (task != NULL) {
@@ -1713,7 +1729,7 @@ static bool sleepers_add(SableTask *task) {
 static void sleep_sooner(void) {
     wake_timekeepers();
     leave_time();
-    if (worker_count <= 0) {
+    if (workers_running() <= 0) {
         mutex_lock(&park_lock);
         condition_broadcast(&main_condition);
         mutex_unlock(&park_lock);
@@ -2460,7 +2476,7 @@ static void executor_hold(SableExecutor *executor, SableTask *task) {
 // one waiting, it is tried again for a moment: a call to an actor is often
 // over before a task could be put to wait for it and woken.
 static bool executor_try_take(SableExecutor *executor, SableTask *task) {
-    for (int turn = 0; worker_count > 1 && turn < 4 && __atomic_load_n(&executor->inbox, __ATOMIC_RELAXED) == EXECUTOR_HELD; turn++) {
+    for (int turn = 0; workers_running() > 1 && turn < 4 && __atomic_load_n(&executor->inbox, __ATOMIC_RELAXED) == EXECUTOR_HELD; turn++) {
         for (int i = 0; i < (4 << turn); i++) {
             spin_pause();
         }
@@ -2475,6 +2491,53 @@ static bool executor_try_take(SableExecutor *executor, SableTask *task) {
     return true;
 }
 
+// The task waits for its actor no more. An escalation that is at the actor is
+// waited for, a few steps: the actor may go once the task runs on.
+static void executor_awaited(SableTask *task) {
+    uintptr_t waits = __atomic_load_n(&task->waiting_for, __ATOMIC_RELAXED);
+    while (waits != 0) {
+        if (waits & WAITS_BUSY) {
+            spin_pause();
+            waits = __atomic_load_n(&task->waiting_for, __ATOMIC_RELAXED);
+        } else if (__atomic_compare_exchange_n(&task->waiting_for, &waits, 0, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            return;
+        }
+    }
+}
+
+// The task it waits for, or NULL, as where it waits for an actor. Under
+// tree_lock.
+static SableTask *task_awaited(SableTask *task) {
+    uintptr_t waits = __atomic_load_n(&task->waiting_for, __ATOMIC_ACQUIRE);
+    return waits & WAITS_FOR_ACTOR ? NULL : (SableTask *)waits;
+}
+
+// An escalated task that waits for an actor: the holder is told to look for
+// it in the queue, and is given back, to be escalated too, or NULL. The task
+// is not handed the actor meanwhile, so that the actor is there; the holder
+// is until tree_lock is let go of, as executor_take_or_wait has it. Under
+// tree_lock.
+static SableTask *executor_escalated(SableTask *task) {
+    uintptr_t waits = __atomic_load_n(&task->waiting_for, __ATOMIC_SEQ_CST);
+    do {
+        if (!(waits & WAITS_FOR_ACTOR)) {
+            return NULL;
+        }
+    } while (!__atomic_compare_exchange_n(&task->waiting_for, &waits, waits | WAITS_BUSY, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));
+
+    SableExecutor *executor = (SableExecutor *)(waits & ~(uintptr_t)(WAITS_FOR_ACTOR | WAITS_BUSY));
+    // Not held, it is the task's to take, or another's who puts it in the
+    // queue by the priority it has now.
+    uintptr_t inbox = __atomic_load_n(&executor->inbox, __ATOMIC_RELAXED);
+    while ((inbox & EXECUTOR_BITS) == EXECUTOR_HELD
+           && !__atomic_compare_exchange_n(&executor->inbox, &inbox, inbox | EXECUTOR_RAISED, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    }
+
+    SableTask *holder = (SableTask *)(__atomic_load_n(&executor->holder, __ATOMIC_ACQUIRE) & ~(uintptr_t)(BANDS - 1));
+    __atomic_store_n(&task->waiting_for, waits, __ATOMIC_RELEASE);
+    return holder == task ? NULL : holder;
+}
+
 // The actor taken for the task, or the task in its inbox, to be handed it.
 // A task that waits escalates the holder to its own priority, so that a
 // lower-priority holder, queued behind others, does not keep it waiting
@@ -2485,12 +2548,16 @@ static bool executor_try_take(SableExecutor *executor, SableTask *task) {
 // it, and the actor go with it. (One that takes the actor in between is not
 // escalated.)
 static bool executor_take_or_wait(SableExecutor *executor, SableTask *task) {
-    // Read now: once in the inbox, the task is another thread's to run.
-    int64_t priority = __atomic_load_n(&task->priority, __ATOMIC_RELAXED);
+    int64_t priority = 0;
     uintptr_t inbox = __atomic_load_n(&executor->inbox, __ATOMIC_RELAXED);
+    bool waiting = false;
     for (;;) {
         if (inbox == 0) {
             if (__atomic_compare_exchange_n(&executor->inbox, &inbox, EXECUTOR_HELD, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                if (waiting) {
+                    executor_awaited(task);
+                }
+
                 executor_hold(executor, task);
                 return true;
             }
@@ -2498,11 +2565,21 @@ static bool executor_take_or_wait(SableExecutor *executor, SableTask *task) {
             continue;
         }
 
+        // Where it waits first, then its priority: escalate() sets that and
+        // then looks here, so one of them sees the other. Read now: once in
+        // the inbox, the task is another thread's to run.
+        if (!waiting) {
+            waiting = true;
+            __atomic_store_n(&task->waiting_for, (uintptr_t)executor | WAITS_FOR_ACTOR, __ATOMIC_SEQ_CST);
+            priority = __atomic_load_n(&task->priority, __ATOMIC_SEQ_CST);
+        }
+
         // With no lower band to escalate, no lock is needed to wait.
-        task->next_mail = (SableTask *)(inbox & ~(uintptr_t)EXECUTOR_HELD);
+        uintptr_t waits_there = (uintptr_t)task | (inbox & EXECUTOR_BITS);
+        task->next_mail = (SableTask *)(inbox & ~(uintptr_t)EXECUTOR_BITS);
         uintptr_t held = __atomic_load_n(&executor->holder, __ATOMIC_ACQUIRE);
         if ((int)(held & (BANDS - 1)) <= band_of(priority)) {
-            if (__atomic_compare_exchange_n(&executor->inbox, &inbox, (uintptr_t)task | EXECUTOR_HELD, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            if (__atomic_compare_exchange_n(&executor->inbox, &inbox, waits_there, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
                 return false;
             }
 
@@ -2511,7 +2588,7 @@ static bool executor_take_or_wait(SableExecutor *executor, SableTask *task) {
 
         spin_lock(&hot.tree_lock);
         SableTask *holder = (SableTask *)(__atomic_load_n(&executor->holder, __ATOMIC_ACQUIRE) & ~(uintptr_t)(BANDS - 1));
-        bool waits = __atomic_compare_exchange_n(&executor->inbox, &inbox, (uintptr_t)task | EXECUTOR_HELD, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+        bool waits = __atomic_compare_exchange_n(&executor->inbox, &inbox, waits_there, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
         if (waits && holder != NULL && holder != task && __atomic_load_n(&holder->priority, __ATOMIC_RELAXED) < priority) {
             escalate(holder, priority);
             actor_escalations++;
@@ -2548,6 +2625,19 @@ static void executor_enqueue(SableExecutor *executor, SableTask *task) {
     }
 }
 
+// Those of an actor's queue escalated since they came there, put behind the
+// others of the band they are in now: every task put in the queue again, in
+// its order, once however many were escalated, and only where one was.
+static void executor_reorder(SableExecutor *executor) {
+    SableTask *task = executor->queue;
+    executor->queue = NULL;
+    while (task != NULL) {
+        SableTask *after = task->next_mail;
+        executor_enqueue(executor, task);
+        task = after;
+    }
+}
+
 // The first of an actor's queue, which has one, taken out of it.
 static SableTask *executor_dequeue(SableExecutor *executor) {
     SableTask *task = executor->queue;
@@ -2566,8 +2656,13 @@ static void executor_release(void *actor) {
     for (;;) {
         uintptr_t inbox = __atomic_load_n(&executor->inbox, __ATOMIC_ACQUIRE);
         if (inbox != EXECUTOR_HELD) {
-            // Waiters came: all of them taken, the latest first, into the queue.
-            SableTask *arrived = (SableTask *)(__atomic_exchange_n(&executor->inbox, EXECUTOR_HELD, __ATOMIC_ACQUIRE) & ~(uintptr_t)EXECUTOR_HELD);
+            // Waiters came, or were escalated: all of them taken, the latest first, into the queue.
+            inbox = __atomic_exchange_n(&executor->inbox, EXECUTOR_HELD, __ATOMIC_ACQUIRE);
+            if (inbox & EXECUTOR_RAISED) {
+                executor_reorder(executor);
+            }
+
+            SableTask *arrived = (SableTask *)(inbox & ~(uintptr_t)EXECUTOR_BITS);
             SableTask *in_order = NULL;
             while (arrived != NULL) {
                 SableTask *after = arrived->next_mail;
@@ -2595,6 +2690,7 @@ static void executor_release(void *actor) {
     }
 
     SableTask *next = executor_dequeue(executor);
+    executor_awaited(next);
     next->held = actor;
     executor_hold(executor, next);
     schedule(next);
@@ -2952,17 +3048,23 @@ static void escalate_children(SableTask *task, const SableGroup *group, int64_t 
 
 // Raised to at least this priority, with what it waits for and its
 // children: a higher-priority task waits for it. One queued already moves
-// to its new band now. Under tree_lock.
+// to its new band now, and one that waits for an actor as that is let go of
+// next, whose holder is raised as what it waits for. Under tree_lock.
 static void escalate(SableTask *task, int64_t priority) {
     while (task != NULL && !__atomic_load_n(&task->done, __ATOMIC_ACQUIRE) && __atomic_load_n(&task->priority, __ATOMIC_RELAXED) < priority) {
         bool higher_band = band_of(priority) < band_of(task->priority);
-        __atomic_store_n(&task->priority, priority, __ATOMIC_RELAXED);
+        __atomic_store_n(&task->priority, priority, __ATOMIC_SEQ_CST);
         if (higher_band) {
             requeue(task);
         }
 
         escalate_children(task, NULL, priority);
-        task = task->waiting_on;
+        SableTask *holder = executor_escalated(task);
+        if (holder != NULL && __atomic_load_n(&holder->priority, __ATOMIC_RELAXED) < priority) {
+            actor_escalations++;
+        }
+
+        task = holder != NULL ? holder : task_awaited(task);
     }
 }
 
@@ -3402,7 +3504,7 @@ static void worker_main(void *argument) {
             // While tasks run, one worker watches; while none does, all park.
             // Not one that must be told first of a socket.
             int32_t unwatched = 0;
-            watches = worker_count > 1 && !none_active(__atomic_load_n(&hot.active, __ATOMIC_SEQ_CST))
+            watches = workers_running() > 1 && !none_active(__atomic_load_n(&hot.active, __ATOMIC_SEQ_CST))
                       && (__atomic_load_n(&hot.polling, __ATOMIC_SEQ_CST) != POLLING_NONE
                           || (__atomic_load_n(&waits.io_waiting, __ATOMIC_SEQ_CST) == 0 && __atomic_load_n(&waits.background_waiting, __ATOMIC_SEQ_CST) == 0))
                       && __atomic_compare_exchange_n(&hot.watched, &unwatched, 1, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
@@ -3513,7 +3615,7 @@ static void pool_start_once(void) {
     if (__builtin_expect(__atomic_load_n(&worker_count, __ATOMIC_ACQUIRE) < 0, 0)) {
         static SpinLock starting;
         spin_lock(&starting);
-        if (worker_count < 0) {
+        if (workers_running() < 0) {
             pool_start();
         }
 
@@ -3753,7 +3855,7 @@ bool sable_actor_hop(void *actor) {
         here = task->local->here;
     } else if (actor == NULL) {
         // Off the main thread, unless no other thread runs tasks.
-        here = !on_main_thread || worker_count <= 0 || task == &main_task;
+        here = !on_main_thread || workers_running() <= 0 || task == &main_task;
     } else if (actor == MAIN_ACTOR) {
         here = on_main_thread;
     } else if (executor_try_take(executor_of(actor), task)) {
@@ -4652,7 +4754,7 @@ void sable_tasks_drain(void) {
 }
 
 static void drain(void) {
-    if (worker_count < 0 && !__atomic_load_n(&threads_started, __ATOMIC_ACQUIRE)) {
+    if (workers_running() < 0 && !__atomic_load_n(&threads_started, __ATOMIC_ACQUIRE)) {
         return;
     }
 
@@ -5013,7 +5115,7 @@ static void task_write(Buffer *out, SableTask *task, SableTask *const *kept, int
     int32_t pending = __atomic_load_n(&task->suspended, __ATOMIC_ACQUIRE);
     // The task waited for lets go of those that wait under the lock.
     spin_lock(&hot.tree_lock);
-    SableTask *waited = pending == PENDING_WAIT ? task->waiting_on : NULL;
+    SableTask *waited = pending == PENDING_WAIT ? task_awaited(task) : NULL;
     int64_t waited_number = waited == NULL ? -2 : waited == &main_task ? -1 : waited->serial;
     spin_unlock(&hot.tree_lock);
     int64_t parent = task_number(__atomic_load_n(&task->parent, __ATOMIC_ACQUIRE), kept, kept_count);
@@ -5143,7 +5245,7 @@ int64_t sable_task_statistic(int64_t which) {
 static void report_tasks(void) {
     fprintf(stderr, "sable: tasks %lld, %lld at most at once, %lld dropped, %lld bytes each, %d workers, %lld actor holders escalated\n",
         (long long)thread_sum(offsetof(SableThread, tasks_spawned)), (long long)tasks_most, (long long)tasks_dropped, (long long)sizeof(SableTask),
-        worker_count < 0 ? 0 : worker_count, (long long)actor_escalations);
+        workers_running() < 0 ? 0 : workers_running(), (long long)actor_escalations);
     fprintf(stderr, "sable: wakes %lld of workers, %lld of the reactor, %lld of the main thread; %lld watches\n",
         (long long)worker_wakes, (long long)reactor_wakes, (long long)main_wakes, (long long)worker_watches);
     fprintf(stderr, "sable: locks found held %lld, slept for %lld\n", (long long)locks_contended, (long long)locks_slept);

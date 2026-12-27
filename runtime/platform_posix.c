@@ -990,10 +990,11 @@ static void platform_start(void) {
 
 // ---- Memory ----------------------------------------------------------------
 
-// The system's mapping is aligned to a page, not to the slab: twice the size
-// is mapped, and what lies outside the aligned slab within it unmapped.
-static void *map_slab(size_t size) {
-    char *mapped = mmap(NULL, size * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+// The system's mapping is aligned to a page, not to a slab: a slab more is
+// mapped, and what lies outside the aligned ones within it unmapped.
+static void *map_slabs(size_t size, int *count) {
+    size_t room = size * (size_t)*count;
+    char *mapped = mmap(NULL, room + size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mapped == MAP_FAILED) {
         return NULL;
     }
@@ -1005,7 +1006,7 @@ static void *map_slab(size_t size) {
     }
 
     if (size - before > 0) {
-        munmap((char *)start + size, size - before);
+        munmap((char *)start + room, size - before);
     }
 
     return (void *)start;
@@ -1311,7 +1312,7 @@ static void *thread_main(void *pointer) {
 static _Thread_local int thread_start_failure;
 
 static int thread_start_error(char **text) {
-    *text = strdup(strerror(thread_start_failure));
+    *text = copy_text(strerror(thread_start_failure));
     return thread_start_failure;
 }
 
@@ -1761,24 +1762,52 @@ static bool sysfs_has(const int32_t *numbers, int32_t count, int32_t number) {
     return false;
 }
 
+// A core's number: the first of its processors, as the kernel lists them. Its
+// core_id may be another core's too, as a machine whose cores are in clusters
+// may number each cluster's from 0 (#2017): it is used only where there is no
+// list, and then out of the way of the processors' numbers.
+static int64_t sysfs_core(const char *sys, int32_t id) {
+    // The second is the first's name before Linux 5.
+    static const char *const lists[] = { "core_cpus_list", "thread_siblings_list" };
+    char path[4096];
+    for (int i = 0; i < 2; i++) {
+        snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/topology/%s", sys, id, lists[i]);
+        int32_t *siblings;
+        int32_t count = sysfs_list(path, &siblings);
+        int32_t first = count > 0 ? siblings[0] : -1;
+        free(siblings);
+        if (first >= 0) {
+            return first;
+        }
+    }
+
+    snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/topology/core_id", sys, id);
+    int64_t core = sysfs_number(path, -1);
+    return core >= 0 ? (int64_t)1 << 31 | core : id;
+}
+
 // /sys/devices/system/cpu: each online processor's core and package, and its
 // caches; /sys/devices/system/node, which node each is in. A hybrid Intel
 // processor lists its kinds of core in /sys/devices/cpu_core and cpu_atom;
-// an ARM one gives each processor's capacity, 1024 the fastest's.
-static bool topology_read(Topology *topology) {
+// an ARM one gives each processor's capacity, 1024 the fastest's. 'sys' is
+// /sys, or a tree made to be read in its place.
+static bool sysfs_topology(Topology *topology, const char *sys) {
+    char path[4096];
     int32_t *online;
-    int32_t count = sysfs_list("/sys/devices/system/cpu/online", &online);
+    snprintf(path, sizeof path, "%s/devices/system/cpu/online", sys);
+    int32_t count = sysfs_list(path, &online);
     if (count == 0) {
         return false;
     }
 
     int32_t *nodes = calloc((size_t)count, sizeof(int32_t));
     int32_t *fast, *slow;
-    int32_t fast_count = sysfs_list("/sys/devices/cpu_core/cpus", &fast);
-    int32_t slow_count = sysfs_list("/sys/devices/cpu_atom/cpus", &slow);
-    char path[256];
+    snprintf(path, sizeof path, "%s/devices/cpu_core/cpus", sys);
+    int32_t fast_count = sysfs_list(path, &fast);
+    snprintf(path, sizeof path, "%s/devices/cpu_atom/cpus", sys);
+    int32_t slow_count = sysfs_list(path, &slow);
     for (int node = 0; nodes != NULL && node < 1024; node++) {
-        snprintf(path, sizeof path, "/sys/devices/system/node/node%d/cpulist", node);
+        snprintf(path, sizeof path, "%s/devices/system/node/node%d/cpulist", sys, node);
         int32_t *in;
         int32_t in_count = sysfs_list(path, &in);
         for (int32_t i = 0; i < count; i++) {
@@ -1792,11 +1821,10 @@ static bool topology_read(Topology *topology) {
 
     for (int32_t i = 0; i < count; i++) {
         int32_t id = online[i];
-        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/core_id", id);
-        int64_t core = sysfs_number(path, id);
-        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/physical_package_id", id);
+        int64_t core = sysfs_core(sys, id);
+        snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/topology/physical_package_id", sys, id);
         int64_t package = sysfs_number(path, 0);
-        snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", id);
+        snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/cpu_capacity", sys, id);
         int64_t capacity = sysfs_number(path, -1);
         int32_t efficiency = fast_count > 0 && slow_count > 0 ? (sysfs_has(fast, fast_count, id) ? 1 : 0)
             : capacity >= 0 ? (int32_t)capacity : 0;
@@ -1806,13 +1834,13 @@ static bool topology_read(Topology *topology) {
     for (int32_t i = 0; i < count; i++) {
         for (int index = 0; index < 32; index++) {
             int id = online[i];
-            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cache/index%d/level", id, index);
+            snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/cache/index%d/level", sys, id, index);
             int64_t level = sysfs_number(path, -1);
             if (level < 0) {
                 break;
             }
 
-            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cache/index%d/type", id, index);
+            snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/cache/index%d/type", sys, id, index);
             FILE *file = fopen(path, "re");
             char type[32] = "";
             if (file != NULL) {
@@ -1824,11 +1852,11 @@ static bool topology_read(Topology *topology) {
             }
 
             int32_t kind = strncmp(type, "Data", 4) == 0 ? CACHE_DATA : strncmp(type, "Instruction", 11) == 0 ? CACHE_INSTRUCTION : CACHE_UNIFIED;
-            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cache/index%d/size", id, index);
+            snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/cache/index%d/size", sys, id, index);
             int64_t size = sysfs_number(path, 0);
-            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cache/index%d/coherency_line_size", id, index);
+            snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/cache/index%d/coherency_line_size", sys, id, index);
             int64_t line = sysfs_number(path, 0);
-            snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cache/index%d/shared_cpu_list", id, index);
+            snprintf(path, sizeof path, "%s/devices/system/cpu/cpu%d/cache/index%d/shared_cpu_list", sys, id, index);
             int32_t *shared;
             int32_t shared_count = sysfs_list(path, &shared);
             if (shared_count == 0) {
@@ -1850,6 +1878,12 @@ static bool topology_read(Topology *topology) {
     free(slow);
     free(online);
     return true;
+}
+
+// SABLE_SYSFS names a tree to read in place of /sys, for tests.
+static bool topology_read(Topology *topology) {
+    const char *sys = getenv("SABLE_SYSFS");
+    return sysfs_topology(topology, sys != NULL && *sys != '\0' ? sys : "/sys");
 }
 
 // The processors a control group's quota comes to, rounded up: what the file
@@ -2026,7 +2060,7 @@ static void platform_at_thread_exit(void *value) {
 
 static char *dynamic_error(void) {
     const char *message = dlerror();
-    return strdup(message != NULL ? message : "the system does not say why");
+    return copy_text(message != NULL ? message : "the system does not say why");
 }
 
 static void *library_open(const char *path, int flags, char **message) {
@@ -2049,7 +2083,7 @@ static bool library_symbol(void *library, const char *name, void **address, char
     *address = dlsym(library, name);
     const char *why = *address == NULL ? dlerror() : NULL;
     if (why != NULL) {
-        *message = strdup(why);
+        *message = copy_text(why);
     }
 
     return why == NULL;
@@ -3606,35 +3640,28 @@ static bool make_directory(const char *name) {
     return mkdir(name, 0777) == 0;
 }
 
-static char **list_directory(const char *name, size_t *count) {
+static bool list_directory(const char *name, NameList *list) {
     DIR *directory = opendir(name);
     if (directory == NULL) {
-        return NULL;
+        return false;
     }
 
-    size_t capacity = 16;
-    char **names = malloc(capacity * sizeof(char *));
     struct dirent *entry;
     while ((entry = readdir(directory)) != NULL) {
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
             continue;
         }
 
-        if (*count == capacity) {
-            capacity *= 2;
-            names = realloc(names, capacity * sizeof(char *));
-        }
-
-        names[(*count)++] = strdup(entry->d_name);
+        name_list_add(list, strdup(entry->d_name));
     }
 
     closedir(directory);
-    return names;
+    return true;
 }
 
 static char *environment_variable(const char *name) {
     const char *value = getenv(name);
-    return value == NULL ? NULL : strdup(value);
+    return value == NULL ? NULL : copy_text(value);
 }
 
 // ---- Processes (Sable.Process's floor) ----------------------------------
@@ -3699,7 +3726,7 @@ static char *executable_path(int argc, char **argv) {
     }
 
 #if SABLE_IOS
-    char *found = strdup(argv[0]);
+    char *found = copy_text(argv[0]);
 #else
     char *found = find_program(argv[0]);
 #endif
@@ -3711,7 +3738,7 @@ static char *executable_path(int argc, char **argv) {
         }
     }
 
-    return strdup(argv[0]);
+    return copy_text(argv[0]);
 }
 
 // ---- Randomness ----------------------------------------------------------

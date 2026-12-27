@@ -26,6 +26,7 @@ public final class TransformManyBlock<Input: Sendable, Output: Sendable>: Datafl
 
     let engine: BlockEngine<Input, Output>
     let outlet: BlockOutlet<Output>
+    let taker: OutletTaker<Output>
 
     /// A block that makes items of each item it takes in, holding at most so
     /// many (none: as many as come) and working on so many at once. What it
@@ -33,6 +34,7 @@ public final class TransformManyBlock<Input: Sendable, Output: Sendable>: Datafl
     public init(capacity: Int? = none, parallelism: Int = 1, ordered: Bool = true, _ transform: @escaping @Sendable async (Input) throws -> Output[]) {
         let outlet = BlockOutlet<Output>(capacity, toEvery: false)
         self.outlet = outlet
+        taker = OutletTaker(outlet)
         engine = BlockEngine(capacity: capacity, parallelism: parallelism, ordered: ordered, outlet: outlet, atEnd: { .Nothing }, work: { item in
             return .Many(try await transform(item))
         })
@@ -49,7 +51,8 @@ public final class TransformManyBlock<Input: Sendable, Output: Sendable>: Datafl
     }
 
     // Let go of, it is completed: its workers, which hold what it is made
-    // of, work on what it holds and end, rather than wait for more forever.
+    // of, work on what it holds and end, rather than wait for more forever;
+    // what they make is dropped once no iterator and no link takes it.
     deinit {
         engine.complete()
     }
@@ -65,7 +68,8 @@ public final class TransformManyBlock<Input: Sendable, Output: Sendable>: Datafl
     public var failure: (any Error)? => engine.status.failure
 
     /// Waits until the block has worked on every item and its own are
-    /// taken; throws what it faulted with.
+    /// taken; throws what it faulted with, and `CancellationError` if the
+    /// task is canceled as it waits: the block goes on.
     public fn completion() async throws {
         try await engine.status.completion(outlet.drained)
     }
@@ -96,7 +100,7 @@ public final class TransformManyBlock<Input: Sendable, Output: Sendable>: Datafl
 
     /// The items it makes, as they come: as `receive()`.
     public fn makeAsyncIterator() -> DataflowIterator<Output> {
-        return DataflowIterator(outlet)
+        return DataflowIterator(outlet, taker: taker)
     }
 
     /// How many items wait to be worked on.

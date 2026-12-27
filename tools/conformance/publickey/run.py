@@ -20,8 +20,8 @@ HASHES = {"SHA-1", "SHA-256", "SHA-384", "SHA-512", "SHA3-256", "SHA3-384", "SHA
 
 # What the library has nothing for; the symmetric ones are crypto/run.py's.
 OTHERS = {
-    "DsaVerify": "DSA", "DsaP1363Verify": "DSA", "EcdsaBitcoinVerify": "Bitcoin's rule that s is the lower of the two", "JsonWebSignature": "JWS, of which the library has only JWK", "JsonWebKey": "JWK sets and JWS",
-    "JsonWebCrypto": "JWS and JWE", "JsonWebEncryption": "JWE", "HpkeTest": "HPKE", "HpkeEncapTest": "HPKE", "HpkeSequenceTest": "HPKE",
+    "DsaVerify": "DSA", "DsaP1363Verify": "DSA", "EcdsaBitcoinVerify": "Bitcoin's rule that s is the lower of the two", "JsonWebSignature": "jose/run.py's", "JsonWebKey": "jose/run.py's",
+    "JsonWebCrypto": "jose/run.py's", "JsonWebEncryption": "jose/run.py's", "HpkeTest": "HPKE", "HpkeEncapTest": "HPKE", "HpkeSequenceTest": "HPKE",
     "EddsaToXdh": "Ed25519 keys made X25519 ones", "EcCurveTest": "curves by their parameters",
     "BlsSigVerify": "BLS", "BlsHashToG2": "BLS", "BlsAggregateVerify": "BLS", "RistrettoScalarTest": "Ristretto",
     "PrimalityTest": "a primality test of its own, which keys' making is not", "MlDsaVerify": "pqc/run.py's", "MlDsaSign": "pqc/run.py's",
@@ -143,7 +143,9 @@ def skip(part, tests, reason):
 
 def formats(group):
     jwk = group.get("publicKeyJwk")
-    ask("the groups' keys, in each format", f"formats {group['publicKeyDer']} {word(group['publicKeyPem'])} {word(jwk) if jwk else '-'}", lambda answer: answer == "same", group["publicKeyDer"])
+    # "Acceptable" there, and refused here: Ed25519PublicKey says why.
+    small = any("SmallOrderPublicKey" in test["flags"] for test in group["tests"])
+    ask("the groups' keys, in each format", f"formats {group['publicKeyDer']} {word(group['publicKeyPem'])} {word(jwk) if jwk else '-'}", lambda answer: "a point of small order" in answer if small else answer == "same", group["publicKeyDer"])
 
 
 def main():

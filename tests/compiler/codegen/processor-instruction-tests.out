@@ -81,7 +81,7 @@ PBKDF2 6328cf22d4af42b99097a14e2b5c1f095f642a7b5b3a1c09f84e618808da9f9b5a3b1c5f8
 before
 //--- stderr
 fatal error: the target has no instruction for 'sha256_schedule0': arm64's, of ProcessorInstructions.Sha256
-  at one-the-target-has-not-traps.sb:8:60
+  at one-the-target-has-not-traps.sb:8:11
 //--- exit 134
 //=== one-under-portable-is-not-there
 CarrylessMultiply false
@@ -178,7 +178,7 @@ define internal noundef i64 @"sable.Test.lanes$without
 define internal <2 x i64> @"sable.Test.folded$with.pclmul.sse4.1.ssse3
 define internal <2 x i64> @"sable.Test.folded$without
 define internal <2 x i64> @"sable.Test.mapped$closure0
-define internal <2 x i64> @"sable.Test.mapped$closure1
+define internal { i1, <2 x i64>, ptr } @"sable.Test.mapped$closure1
 define internal <2 x i64> @sable.Test.helper
 define internal <32 x i8> @"sable.Test.wide$with.aes.avx2.pclmul.sse4.1.ssse3.vaes.vpclmulqdq
 define internal void @"sable.Test.wide$with.aes.avx2.pclmul.sse4.1.ssse3.vaes.vpclmulqdq$entry
@@ -195,7 +195,7 @@ define internal noundef i64 @"sable.Test.lanes$without
 define internal <2 x i64> @"sable.Test.folded$with.pclmul.sse4.1.ssse3
 define internal <2 x i64> @"sable.Test.folded$without
 define internal <2 x i64> @"sable.Test.mapped$closure0
-define internal <2 x i64> @"sable.Test.mapped$closure1
+define internal { i1, <2 x i64>, ptr } @"sable.Test.mapped$closure1
 define internal <2 x i64> @"sable.Test.helped$with.pclmul.sse4.1.ssse3
 define internal <2 x i64> @"sable.Test.helped$without
 define internal <32 x i8> @"sable.Test.wide$with.aes.avx2.pclmul.sse4.1.ssse3.vaes.vpclmulqdq
@@ -211,7 +211,7 @@ define internal noundef i64 @sable.Test.kernel
 define internal <2 x i64> @"sable.Test.folded$with.aes
 define internal <2 x i64> @"sable.Test.folded$without
 define internal <2 x i64> @"sable.Test.mapped$closure0
-define internal <2 x i64> @"sable.Test.mapped$closure1
+define internal { i1, <2 x i64>, ptr } @"sable.Test.mapped$closure1
 define internal <2 x i64> @sable.Test.helper
 define internal <32 x i8> @"sable.Test.wide$with.aes
 define internal <32 x i8> @"sable.Test.wide$without
@@ -224,7 +224,7 @@ define internal noundef i64 @sable.Test.kernel
 define internal <2 x i64> @"sable.Test.folded$with.aes
 define internal <2 x i64> @"sable.Test.folded$without
 define internal <2 x i64> @"sable.Test.mapped$closure0
-define internal <2 x i64> @"sable.Test.mapped$closure1
+define internal { i1, <2 x i64>, ptr } @"sable.Test.mapped$closure1
 define internal <2 x i64> @"sable.Test.helped$with.aes
 define internal <2 x i64> @"sable.Test.helped$without
 define internal <32 x i8> @"sable.Test.wide$with.aes

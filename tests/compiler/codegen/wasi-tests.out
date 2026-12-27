@@ -77,3 +77,14 @@ aborted
 held
 fatal error: a lock is taken that is held already: with one thread running every task, it would never be released
 aborted
+//=== a-static-library-links-into-a-c-program-for-wasi
+//--- sable build counter.sb --emit staticlib --target wasm32-wasi -O2 | -
+//--- $ {python} -I link.py
+//--- $ wasmtime run host.wasm
+2
+3
+//=== a-test-under-wasmtime-has-the-shared-check
+test result: ok. 1 passed; 0 failed
+//=== a-leak-check-profile-under-wasmtime
+//--- sable run -q --target wasm32-wasi
+leak check: 1

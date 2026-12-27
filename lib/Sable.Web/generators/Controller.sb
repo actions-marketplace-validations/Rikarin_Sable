@@ -190,7 +190,23 @@ fn controller(_ declaration: Declaration, _ output: inout Output) -> String? {
             body.appendLine("        action\(count).answersInvalid = false")
         }
 
-        settings.write(over: common ?? Settings(), "action\(count)", body)
+        // Its own types are each read; of its controller's, which are those of
+        // other actions too, one is.
+        let shared = common ?? Settings()
+        let reads = bodyRead(method, routeParameters(route))
+        if let unread = settings.consumes.first(where: { !isRead($0, as: reads) }) {
+            output.error("'@consumes' names '\(unread)', which '\(method.name)' does not read: \(readTypes(reads))", at: method.location)
+            wrong = true
+        } else if settings.consumes.isEmpty, let media = shared.consumes.first, !shared.consumes.contains(where: { isRead($0, as: reads) }) {
+            output.error("'@controller' 'consumes:' names '\(media)', and nothing '\(method.name)' reads: \(readTypes(reads))", at: method.location)
+            wrong = true
+        }
+
+        if reads != "Any" {
+            body.appendLine("        action\(count).reads = .\(reads)")
+        }
+
+        settings.write(over: shared, "action\(count)", body)
         describe(method, routeParameters(route), takesValidation, "action\(count)", body, &output)
         body.appendLine("        actions.append(action\(count))")
     }
@@ -325,6 +341,71 @@ fn strings(_ argument: Argument, _ what: String, _ location: Location, _ output:
     return none
 }
 
+// Whether a value is written in each of the media types: those of
+// Sable.Web's ResponseFormat, which a generator cannot import (docs/08 §8.5).
+fn written(_ media: String[], _ what: String, _ location: Location, _ output: inout Output) -> Bool {
+    for each in media {
+        if each != "application/json" && each != "application/xml" {
+            output.error("\(what) names '\(each)', which no format writes: 'application/json' and 'application/xml' are written", at: location)
+            return false
+        }
+    }
+
+    return true
+}
+
+// What an action reads its body as, by its parameters: a case of Sable.Web's
+// ControllerBody.
+fn bodyRead(_ method: Member, _ routeNames: String[]) -> String {
+    // What is wrong with a parameter is said as it is written.
+    var said = Output()
+    for parameter in method.parameters {
+        guard let (from, _) = source(of: parameter, routeNames, &said) else {
+            continue
+        }
+
+        if from == .Body {
+            return "Value"
+        }
+
+        let type = parameter.resolved.kind == "optional" ? parameter.resolved.arguments[0] : parameter.resolved
+        if from == .Extract && type.moduleName == "Sable.Web" && (type.name == "JsonBody" || type.name == "FormData") {
+            return type.name == "JsonBody" ? "Json" : "Form"
+        }
+    }
+
+    return "Any"
+}
+
+// Whether a body of the media type is read so, and what is: as Sable.Web's
+// ControllerBody has it, which a generator cannot import (docs/08 §8.5).
+fn isRead(_ media: String, as body: String) -> Bool {
+    let name = media.asciiLowercased()
+    let isJson = name == "application/json" || name.hasSuffix("+json")
+    if body == "Json" || body == "Value" && isJson {
+        return isJson
+    }
+
+    if body == "Value" {
+        return name == "application/xml" || name == "text/xml" || name.hasSuffix("+xml")
+    }
+
+    if body == "Form" {
+        return name == "application/x-www-form-urlencoded" || name == "multipart/form-data"
+    }
+
+    return name.contains("/") && !name.contains(";") && !name.contains("*")
+}
+
+fn readTypes(_ body: String) -> String {
+    return match body {
+        case "Json"  => "a 'JsonBody' is read of 'application/json' and those that end in '+json'"
+        case "Value" => "a value is read of 'application/json', 'application/xml', 'text/xml' and those that end in '+json' or '+xml'"
+        case "Form"  => "a form is read of 'application/x-www-form-urlencoded' and 'multipart/form-data'"
+        default      => "a media type is written without parameters or '*'"
+    }
+}
+
 // The strings of an array literal of plain string literals; none if it is
 // not one.
 fn literals(_ text: String) -> String[]? {
@@ -434,6 +515,10 @@ struct Settings {
             } else if argument.label == "authorize" {
                 settings.policies = texts
             } else if argument.label == "produces" {
+                if !written(texts, "'@controller' 'produces:'", location, &output) {
+                    return none
+                }
+
                 settings.produces = texts
             } else if argument.label == "consumes" {
                 settings.consumes = texts
@@ -497,6 +582,10 @@ struct Settings {
                 } else if attribute.name == "authorize" {
                     settings.policies.append(contentsOf: texts)
                 } else if attribute.name == "produces" {
+                    if !written(texts, "'@produces'", method.location, &output) {
+                        return none
+                    }
+
                     settings.produces.append(contentsOf: texts)
                 } else if attribute.name == "consumes" {
                     settings.consumes.append(contentsOf: texts)
@@ -918,7 +1007,7 @@ fn describe(_ method: Member, _ routeNames: String[], _ takesValidation: Bool, _
 
     let returned = method.returned ?? TypeRef { kind: "tuple", name: "", moduleName: "", text: "Void" }
     if returned.text == "Void" || returned.text == "()" || returned.text.isEmpty {
-        lines.append("operation.produces(status: 204)")
+        lines.append("operation.produces(status: .noContent)")
     } else if returned.conforms(to: "WebResult") {
         lines.append("\(grouped(returned.text)).describeResponses(&operation)")
     } else if isSerializable(returned) {
@@ -926,7 +1015,7 @@ fn describe(_ method: Member, _ routeNames: String[], _ takesValidation: Bool, _
     }
 
     if validated && !takesValidation {
-        lines.append("operation.producesProblem(status: 400)")
+        lines.append("operation.producesProblem(status: .badRequest)")
     }
 
     if lines.isEmpty {

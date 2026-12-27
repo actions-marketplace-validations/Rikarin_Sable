@@ -320,6 +320,56 @@ fn addingAKindOfDependencyTheManifestDoesNotHaveAddsTheField() throws {
         """), edited)
 }
 
+/// A comment on the last one's line is of that one, and stays there (#3102).
+@test(arguments: [
+    ("[\n        .path(\"two\", \"../two\") // two, ours\n    ]", "[\n        .path(\"two\", \"../two\"), // two, ours\n        .path(\"util\", \"../util\")\n    ]"),
+    ("[\n        .path(\"two\", \"../two\"), // two, ours\n    ]", "[\n        .path(\"two\", \"../two\"), // two, ours\n        .path(\"util\", \"../util\"),\n    ]"),
+    ("[\n        .path(\"two\", \"../two\") /* two, ours */ // so\n    ]", "[\n        .path(\"two\", \"../two\"), /* two, ours */ // so\n        .path(\"util\", \"../util\")\n    ]"),
+    ("[\n        .path(\"two\", \"../two\"), /* two, /* and */ ours */\n    ]", "[\n        .path(\"two\", \"../two\"), /* two, /* and */ ours */\n        .path(\"util\", \"../util\"),\n    ]"),
+    ("[\n        .path(\"two\", \"../two\") /* a, b */,\n    ]", "[\n        .path(\"two\", \"../two\") /* a, b */,\n        .path(\"util\", \"../util\"),\n    ]"),
+    ("[.path(\"two\", \"../two\") /* two, ours */]", "[.path(\"two\", \"../two\"), /* two, ours */ .path(\"util\", \"../util\")]"),
+    ("[\n        // none yet\n    ]", "[\n        // none yet\n        .path(\"util\", \"../util\"),\n    ]"),
+])
+fn addingADependencyLeavesTheCommentsWhereTheyAre(_ before: String, _ after: String) throws {
+    let lead = "import Sable.Build\n\nlet manifest = Package {\n    name: \"p\", version: \"1.0.0\",\n    dependencies: "
+    let edited = try SableManifestEditor.set(lead + before + ",\n}\n", "package.sb", "dependencies", "util", SableManifestEditor.element("util", none, "../util"))
+    expect(edited == lead + after + ",\n}\n", edited)
+}
+
+@test(arguments: [
+    ("\"0.1.0\", // bump, at each release", "\"0.1.0\", // bump, at each release\n    dependencies: [\n        .path(\"util\", \"../util\"),\n    ],"),
+    ("\"0.1.0\" // bump, at each release", "\"0.1.0\", // bump, at each release\n    dependencies: [\n        .path(\"util\", \"../util\"),\n    ]"),
+    ("\"0.1.0\" /* bump */", "\"0.1.0\", /* bump */\n    dependencies: [\n        .path(\"util\", \"../util\"),\n    ]"),
+    ("\"0.1.0\", /* bump */", "\"0.1.0\", /* bump */\n    dependencies: [\n        .path(\"util\", \"../util\"),\n    ],"),
+])
+fn addingAFieldLeavesTheCommentsWhereTheyAre(_ before: String, _ after: String) throws {
+    let lead = "import Sable.Build\n\nlet manifest = Package {\n    name: \"p\",\n    version: "
+    let edited = try SableManifestEditor.set(lead + before + "\n}\n", "package.sb", "dependencies", "util", SableManifestEditor.element("util", none, "../util"))
+    expect(edited == lead + after + "\n}\n", edited)
+}
+
+@test(arguments: [
+    ("[\n    \"a\" // the first\n]", "[\n    \"a\", // the first\n    \"b\"\n]"),
+    ("[\n    \"a\", /* the first */\n]", "[\n    \"a\", /* the first */\n    \"b\",\n]"),
+])
+fn addingAMemberLeavesTheCommentsWhereTheyAre(_ before: String, _ after: String) throws {
+    let lead = "import Sable.Build\n\nlet workspace = Workspace { members: "
+    let edited = try SableManifestEditor.addWorkspaceMember(lead + before + " }\n", "workspace.sb", "b")
+    expect(edited == lead + after + " }\n", edited)
+}
+
+/// Adding a package again says where it is anew, and no more (#3103).
+@test(arguments: [
+    (".registry(\"util\", \"0.1\", features: [\"fast\"])", ".path(\"util\", \"../util\", version: \"0.2\", features: [\"fast\"])"),
+    (".path(\"util\", \"../old\", version: \"0.1\", features: [\"fast\"], defaultFeatures: false, optional: true, when: .os(.Linux))", ".path(\"util\", \"../util\", version: \"0.2\", features: [\"fast\"], defaultFeatures: false, optional: true, when: .os(.Linux))"),
+    (".git(\"util\", \"https://example.com/util\", tag: \"v0.1\", version: \"0.1\", optional: true)", ".path(\"util\", \"../util\", version: \"0.2\", optional: true)"),
+])
+fn addingAPackageAgainKeepsItsSettings(_ before: String, _ after: String) throws {
+    let lead = "import Sable.Build\n\nlet manifest = Package { name: \"p\", version: \"1.0.0\", dependencies: ["
+    let edited = try SableManifestEditor.set(lead + before + "] }\n", "package.sb", "dependencies", "util", SableManifestEditor.element("util", "0.2", "../util"))
+    expect(edited == lead + after + "] }\n", edited)
+}
+
 @test
 fn aComputedListIsNotGuessedAt() {
     let text = "import Sable.Build\nfn all() -> Dependency[] { return [] }\nlet manifest = Package { name: \"app\", version: \"0.1.0\", dependencies: all() }\n"
@@ -384,5 +434,38 @@ fn aValueWithAnyCharacterIsReadBackFromTheManifest(_ value: String) throws {
         for c in edited {
             expect(c == '\n' || c.codePoint >= 0x20, edited)
         }
+    })
+}
+
+/// The members of a workspace are evaluated in one compilation (#3089), each
+/// to what it is by itself; one that is wrong, or that asks where it is
+/// written, is left to be evaluated alone, and none sees another's names.
+@test
+fn aWorkspacesManifestsAreEvaluatedTogether() throws {
+    try withTemporaryDirectory({ root in
+        // Its name in each, so that no run before has evaluated them.
+        let unique = Path.fileName(root).replacing("-", with: "_").lowercased()
+        let texts = [
+            "import Sable.Build\n\nlet manifest = Package { name: \"\(unique)_a\", version: \"1.0.0\" }\n",
+            "// The version is worked out.\nimport Sable.Build\n\nfn of(_ n: Int) -> String => \"\\(n).0.0\"\nlet manifest = Package { name: \"\(unique)_b\", version: of(2) }\n",
+            "import Sable.Build\n\nlet of = \"3.1.0\"\nlet manifest = Package {\n    name: \"\(unique)_c\",\n    version: of,\n    description: \"two\\nlines\",\n}\n",
+            "import Sable.Build\n\nlet manifest = Package { name: \"\(unique)_d\", version: missing }\n",
+            "import Sable.Build\n\nlet manifest = Package { name: \"\(unique)_e\", version: \"1.0.\\(#line)\" }\n",
+        ]
+        var paths: String[] = []
+        for (i, text) in texts.enumerated() {
+            try writeUnder(root, "\(i)/package.sb", text)
+            paths.append(Path.join(Path.join(root, "\(i)"), "package.sb"))
+        }
+
+        expect(ManifestEvaluator.evaluateTogether(paths) == 3)
+        // Known now.
+        expect(ManifestEvaluator.evaluateTogether(paths) == 0)
+        for i in 0..<3 {
+            assertEqual(try ManifestEvaluator.evaluate(paths[i]), try ManifestEvaluator.evaluateUncached(paths[i], texts[i]))
+        }
+
+        expectThrows { _ = try ManifestEvaluator.evaluate(paths[3]) }
+        expect((try ManifestEvaluator.evaluate(paths[4])).contains("1.0.3"))
     })
 }

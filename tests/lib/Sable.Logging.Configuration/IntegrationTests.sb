@@ -1,0 +1,174 @@
+module IntegrationTests
+
+// The pipeline in a host (Sable.Hosting).
+
+import Sable.Concurrency
+import Sable.Configuration
+import Sable.Diagnostics
+import Sable.Hosting
+import Sable.Logging
+import Sable.Logging.Configuration
+import Sable.Testing
+
+// A file's text, as a host's `addFile` would read it.
+@immutable
+final class Settings: ConfigurationProvider {
+    let text: Mutex<String>
+
+    init(_ text: String) {
+        self.text = Mutex(text)
+    }
+
+    var name: String => "settings.json"
+
+    fn load() async throws(ConfigurationError) -> ConfigurationValues {
+        return try ConfigurationFormat.Json.parse(text.withLock { $0 }, source: name)
+    }
+}
+
+@test
+fn aHostsLoggersWriteToThePipelineUntilItStops() async {
+    let sink = InMemoryEventSink()
+    let settings = Settings("{\"Serilog\":{\"MinimumLevel\":\"Warning\",\"Properties\":{\"App\":\"orders\"}}}")
+    var builder = ApplicationBuilder()
+    builder.options.handleSignals = false
+    builder.options.reloadOnChange = false
+    builder.configuration.add(settings)
+    builder.useLogPipeline { $0.writeTo(sink) }
+    // Written before the pipeline is made: kept, and given to it.
+    builder.logging.logger("early").warning("before the host")
+    let host = try! await builder.build()
+    let log = host.logging.logger("orders")
+    log.info("hidden")
+    log.warning("shown")
+    // The configuration says otherwise, and is reloaded.
+    settings.text.withLock { $0 = "{\"Serilog\":{\"MinimumLevel\":{\"Default\":\"Debug\"}}}" }
+    _ = host.lifetime.started.register { host.lifetime.requestStop() }
+    let ran = Task.spawn { try! await host.run() }
+    _ = await host.lifetime.started.cancellationRequested()
+    host.reload()
+    await ran.value
+    expect(sink.messages.contains("before the host") && sink.messages.contains("shown") && !sink.messages.contains("hidden"), "\(sink.messages)")
+    expect(sink.events[0].property("App") == .Text("orders"))
+    expect(sink.messages.contains("stopping") == false || sink.messages.contains("stopped"))
+    // Closed: what is logged now is dropped.
+    log.warning("after")
+    expect(!(await Log.logger.flush()))
+    expect(!sink.messages.contains("after"))
+    Log.reset()
+}
+
+@test
+fn aHostWhoseSettingsAreWrongDoesNotStart() async {
+    var builder = ApplicationBuilder()
+    builder.options.handleSignals = false
+    builder.configuration.addValues(["Serilog:WriteTo:0:Name": "Nowhere"])
+    builder.useLogPipeline()
+    var said = ""
+    do {
+        _ = try await builder.build()
+    } catch {
+        said = error.description()
+    }
+
+    expect(said.contains("no sink is named 'Nowhere'"), said)
+}
+
+// Keeps the messages the host's own sink is given.
+@immutable
+final class Before: LogSink {
+    let messages: Mutex<String[]> = Mutex([])
+
+    fn write(_ record: LogRecord) {
+        messages.withLock { $0.append(record.message) }
+    }
+}
+
+struct Unbuilt: Error {
+    fn description() -> String => "unbuilt"
+}
+
+// Why a host was not built is in what it logged as it was.
+@test
+fn whatAHostThatIsNotBuiltLoggedIsNotLost() async {
+    let before = Before()
+    let sink = InMemoryEventSink()
+    var builder = ApplicationBuilder()
+    builder.logging.sinks = [before]
+    builder.services.add("early") { context in
+        context.logging.logger("early").error("the reason")
+        throw Unbuilt()
+    }
+
+    builder.useLogPipeline { $0.writeTo(sink) }
+    builder.logging.logger("start").warning("said first")
+    expect((try? await builder.build()) == none)
+    builder.logging.logger("start").warning("said after")
+    expect(before.messages.withLock { $0 } == ["said first", "the reason", "said after"] && sink.messages.isEmpty, "\(before.messages.withLock { $0 })")
+}
+
+@test
+fn aHostOfAWrongLevelSaysWhatItLogged() async {
+    let before = Before()
+    var builder = ApplicationBuilder()
+    builder.logging.sinks = [before]
+    builder.configuration.addValues(["Serilog:MinimumLevel": "Loud"])
+    builder.useLogPipeline()
+    builder.logging.logger("start").warning("said first")
+    expect((try? await builder.build()) == none && before.messages.withLock { $0 } == ["said first"])
+}
+
+@test
+fn aPipelineIsClosedWhereALaterServiceFails() async {
+    let before = Before()
+    let sink = InMemoryEventSink()
+    var builder = ApplicationBuilder()
+    builder.logging.sinks = [before]
+    builder.useLogPipeline { $0.writeTo(sink) }
+    builder.logging.logger("start").warning("said first")
+    builder.services.add("late") { context in
+        context.logging.logger("late").error("the reason")
+        throw Unbuilt()
+    }
+
+    expect((try? await builder.build()) == none)
+    expect(sink.messages == ["said first", "the reason"] && before.messages.withLock { $0 }.isEmpty)
+    expect(!(await Log.logger.flush()))
+    builder.logging.logger("start").warning("said after")
+    expect(before.messages.withLock { $0 } == ["said after"] && sink.messages.count == 2)
+    Log.reset()
+}
+
+@test
+fn aHostThatIsDisposedClosesItsPipeline() async throws {
+    let sink = InMemoryEventSink()
+    var builder = ApplicationBuilder()
+    builder.useLogPipeline { $0.writeTo(sink) }
+    let host = try await builder.build()
+    host.logging.logger("a").info("kept")
+    await host.disposeAsync()
+    expect(sink.messages == ["kept"] && !(await Log.logger.flush()))
+    Log.reset()
+}
+
+@test
+fn whatIsPastWhatAHostKeepsIsCounted() async throws {
+    let said: Mutex<String[]> = Mutex([])
+    SelfLog.enable { line in
+        said.withLock { $0.append(line) }
+    }
+
+    let sink = InMemoryEventSink()
+    var builder = ApplicationBuilder()
+    builder.useLogPipeline { $0.writeTo(sink) }
+    let log = builder.logging.logger("start")
+    for i in 0..<1003 {
+        log.warning("\(i)")
+    }
+
+    let host = try await builder.build()
+    SelfLog.disable()
+    await host.disposeAsync()
+    expect(sink.messages.count == 1000 && said.withLock { $0 }.contains { $0.contains("3 records written before") }, "\(said.withLock { $0 })")
+    Log.reset()
+}

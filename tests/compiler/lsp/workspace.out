@@ -20,7 +20,7 @@ params.diagnostics[].code = ["S3004"]
 params.diagnostics[].code = ["S3004"]
 params.diagnostics[].code = ["S3004"]
 //=== the-client-is-asked-to-watch-the-files
-params.registrations[].registerOptions.watchers[].globPattern = [["**/*.sb", "**/sable.lock"]]
+params.registrations[].registerOptions.watchers[].globPattern = [["**/*", "**/*.sb", "**/sable.lock"]]
 //=== hover-sees-what-was-just-typed
 result.contents.value = "```sable\nlet a: Int\n```"
 result.contents.value = "```sable\nlet fresh: String\n```"
@@ -35,3 +35,8 @@ result.capabilities.documentRangeFormattingProvider = true
 //=== the-loading-is-reported-as-progress
 params.value.title = "Loading the workspace"
 params.value.message = "3 file(s)"
+//=== a-missing-brace-leaves-what-it-takes-in-as-it-is
+{"id": 2, "jsonrpc": "2.0", "result": []}
+{"id": 3, "jsonrpc": "2.0", "result": []}
+{"id": 4, "jsonrpc": "2.0", "result": []}
+{"id": 5, "jsonrpc": "2.0", "result": [{"newText": "fn before() -> Int {\n    return 1\n", "range": {"end": {"character": 0, "line": 4}, "start": {"character": 0, "line": 2}}}]}

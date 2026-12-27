@@ -389,6 +389,17 @@ let x = (a, b).c
 let x = [k: v].count
 let x = p?.x?.y
 let x = xs[i]?.y
+//=== a-captured-value-may-have-braces
+//@ check: clean
+//@ check: roundtrip
+// #2821: the list was read as an array. One without a value in braces is
+// one still, and so is one whose brace is no item's value.
+let x = [a, b = xs.map { $0 + 1 }] { a + b.count }
+let x = [p = P { v: 3 }] { p.v }
+let x = [a, b = { 3 }()] (x: Int) => a + b + x
+let x = [weak c, b = f(1, { [1, 2][$0] }), d] y => d
+let x = [a, xs.map { $0 }].count
+let x = [a, b = 1, { 2 }]
 //=== a-bracket-right-after-type-arguments-indexes-the-type
 //@ check: clean
 // #1384: a static subscript's use; a space before it is a comparison's.
@@ -437,3 +448,59 @@ let x = y as any P | c
 let x = y as any P?
 let x = y as (any P)? ?? z
 let f = (x: any P?) => x
+
+//=== a-condition-before-an-empty-literal-is-no-type
+//@ check: clean roundtrip
+// #2831: 'flag ? []' was the array type of 'flag?'.
+let x = [flag ? [] : a].count
+let x = [flag ? [:] : d].count
+let x = [flag ? [] : a](0)
+let x = [flag ? [:] : d](0)
+let x = [a: flag ? [] : b].count
+let x = [flag ? [:] : [:]].count
+let x = [flag ? [] : [], other ? [] : a].first
+let x = [String: Int?[]]().count
+let x = [String: Int?[:]]().count
+let x = Int?[].make()
+let x = Int?[:].make()
+//=== a-comparison-of-a-cast-has-no-type-arguments
+//@ check: clean roundtrip
+// #2835: a '<' after 'as Int' opened type arguments no '>' closed.
+let a = x as Int < 4
+let a = x as Int<4
+let a = x as Int < y
+let a = x as Int<y
+let a = x as Int<y && z>w
+let a = f(x as Int < y, z)
+let a = f(x as Int<4)
+let a = f(x as Int<y, z)
+let a = [x as Int<y]
+let a = x as Int<y ? 1 : 2
+let a = x as Int<y == (z>w)
+let a = x as? Box<Int>
+let a = x as! Box<Int>.Item
+let a = x is Box<Box<Int>>
+let a = x is Box<Int> && y
+let a = x is Box<Int> == y
+let a = x is Box<Int> ? 1 : 2
+let a = x as? Box<Int> ?? y
+let a = x as Buf<Int, 4>
+let a = x as Buf<-1>
+let a = x as Box<@Sendable (Int, Int) throws -> Void>
+let a = f(x as Pair<Int, String[]>, y)
+let a = (x as Box <Int>)
+//=== a-cast-in-a-condition-ends-at-the-body
+//@ check: clean roundtrip
+//@ view: shape Block/*
+fn f() {
+    if x as Int < 4 { }
+    if x as Int<4 { }
+    if x as Int<y { }
+    if x as Int<y, z { }
+    if x is Box<Int> { }
+    if let b = x as? Box<Box<Int>> { }
+    guard let b = x as? Box<Int> else { return }
+    while x as Int < y && x is Box<Box<Int>> { }
+    let b = x as Box<Int>
+    b.f()
+}

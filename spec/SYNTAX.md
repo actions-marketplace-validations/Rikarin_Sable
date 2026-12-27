@@ -314,6 +314,8 @@ T[8]                // exactly 8, its elements inline where the array is;
 T[..64]             // room for 64 inline, growing and shrinking within it
                     // (k in T[k], T[..k]: a literal, a const, or a value parameter; docs/03 §3.4)
 T[:]                // slice view
+                    // (the '?' of 'T?[]' and 'T?[:]' touches its type:
+                    // 'c ? [] : a' is a conditional)
 [K: V]              // dictionary (Dictionary<K, V>, K: Hashable), in insertion order
 (A, B, C)           // tuple
 (label: A, b: B)    // labeled tuple
@@ -818,6 +820,16 @@ Of the initializers of a generic type made without its type arguments, each
 says them for itself, as each of a generic function's overloads does: beside
 `init(item: T)` and `init(_ all: T[])` in `Cell<T>`, `Cell([true])` is the
 second and a `Cell<Bool>`, and `Cell(item: [true])` a `Cell<Bool[]>`.
+
+In a generic type, and in an extension of it, its bare name before `.` or `(`
+is the type with its own type arguments: in `Queue<E>`, `Queue.made(1)` is
+`Queue<E>.made(1)`, also where an `E?` is wanted of it. It is another instance
+where an argument says what a parameter is, `Box(transform(value))`, and where
+what the call gives would else not be what is wanted: the `Box<U>` of
+`fn map<U>(...) -> Box<U> => Box.empty()`. To call another's member where
+neither says so, write its type arguments: `Queue<E?>.made(1)`. A parameter
+that only a literal or a closure given settles is the wanted result's first, as
+anywhere: `Queue.build { first }`, where an `E?` is wanted, is of a `Queue<E?>`.
 
 An overloaded function taken as a value is chosen by the same rules, among
 those of the type wanted, as a call with arguments of that type and no labels:
@@ -1385,9 +1397,11 @@ Outside `@flags` no two cases share a value (S3142).
   declared: a field decides only where those before it are equal, `a.x < b.x ||
   a.x == b.x && a.y < b.y`. A NaN is neither less than a number nor equal to
   one, so of two values that differ in one, neither is less, whatever the later
-  fields hold, as of Swift's tuples and Rust's derived `PartialOrd`. A union is
-  ordered by its cases, as they are declared, and two values of one case by
-  what they hold, as a struct's fields.
+  fields hold, as of Swift's tuples and Rust's derived `PartialOrd`, and `<=`
+  and `>=` are false too. A union is ordered by its cases, as they are declared,
+  and two values of one case by what they hold, as a struct's fields. A type
+  that may hold a float derives `sortsBefore` as well, by which it is sorted
+  with the NaNs last, field by field (docs/06 §6.4).
 - `@derive(Equatable, Hashable, Comparable, Debug)` on an enum compares cases,
   orders them as they are declared, and describes one as `Direction.East`.
   A `@flags` enum derives `Equatable`, `Hashable` and `Debug` by the
@@ -1524,6 +1538,13 @@ for every one of those, `extension Outer.Inner` (S3031), with the outer type's
 parameters in scope as they are in its own declaration: `extension Outer.Inner
 where T: Equatable` is of those whose `T` is. Arguments after its name are of
 its own parameters alone.
+
+Constrained extensions may each give a method or a computed property of one
+name, `var word: String` of `extension Box where T == Int` and of `extension Box
+where T == String`: a use means the one whose condition the type meets, and of
+several it meets the one that asks more; where neither does it is ambiguous
+(S3008). Two properties of one name under the same condition, or one beside a
+property that has none, are S2000.
 
 ### What a file sees of them
 
@@ -1669,7 +1690,10 @@ run measured in the other stride, and `xs.bytes` is
 `xs.reinterpreted(as: U8.self)`. It is a slice like any other, kept and
 passed on as one, which holds the buffer. The run's bytes must be a whole
 number of `T`s and start, in their buffer, at a multiple of `T`'s stride,
-or the view traps — an array's first element always does.
+or the view traps — an array's first element always does. Bytes that are
+not aligned for a `T`, as an inline array's or a string's may not be, are
+copied to be seen; those of C's memory (`withForeignArray`,
+`init(adopting:)`) trap.
 
 ```sable
 struct Vector3 { var x: F32; var y: F32; var z: F32 }   // 12 bytes, no padding
@@ -1726,6 +1750,10 @@ fn zip<A, B, S1, S2>(_ a: S1, _ b: S2) -> some Sequence<(A, B)>
   compiled for its types.
 - Constraints: protocol conformance (`T: P`), class inheritance (`T: Widget`),
   same-type (`where S.Element == T`), `Sized`, `Copyable`, `Sendable`.
+- A `where` item is a constraint where a type is followed by `:`, or by `==`
+  and a type that ends the item; anything else is a predicate over value
+  parameters: `where N == 4`, `where N == M * 2`, `where (N == 0) || N > 8`.
+  `where N == M` says the same of two values as of two types: they are one.
 - A type parameter has no default: `struct G<T = Int>` is an error (S1022), of
   every declaration that has type parameters. An `alias` names a type with its
   arguments written, `alias IntG = G<Int>`.
@@ -1862,13 +1890,24 @@ struct Document {
 }
 ```
 
-A brace directly after a field's initializer opens an accessor block, not a
-trailing closure, when its first token is `get`, `set`, `willSet` or `didSet`:
+A brace directly after a property's initial value opens its accessors, not a
+trailing closure, when it begins with `get`, `set`, `willSet` or `didSet`,
+after any attributes and modifiers of its own, and a body (`{` or `=>`) or
+another accessor follows. After a `var`'s, the word may also be all there is,
+`{ get }`. Anywhere else the word is a name, as it is with anything else after
+it:
 
 ```sable
 var tracked: Int = 0 { willSet { } }    // accessors
+var level: Int = 0 { @inline(always) didSet { } }
+var count: Int = 0 { get private set }  // accessors, which want bodies (S3112)
 let handler = makeHandler { }           // trailing closure
+let first = run { get }                 // and so is this: a 'let' has no 'get'
+var next = run { set(0) }               // and this: 'set' is called
+var last = (run { get })                // and this, in parentheses
 ```
+
+A protocol's requirement stores nothing, so it has no initial value (S3680).
 
 ### Subscripts
 
@@ -1970,6 +2009,10 @@ subscript(key: Key) -> Value? {
     }
 }
 ```
+
+What it yields may be what another such subscript gives, or a part of it:
+`modify { yield &map[key] }` lends the value where `map` keeps it, and copies
+nothing.
 
 It yields once, as a statement of its body — not in a branch or a loop —
 and does not `return` (S3669). A compound assignment goes through it
@@ -2399,8 +2442,12 @@ switch exitCode {                  // an Int?
 ```
 
 A cast and an `is` take a type and stop at an operator: `y as Int & mask` is
-`(y as Int) & mask`, and so with `|`, and with `<` and a conditional's `?` that
-have a space before them. A union is in parentheses there, `u as? (Dog | Int)`,
+`(y as Int) & mask`, and so with `|`, and with a conditional's `?` that has a
+space before it. A `<` after the type opens its type arguments where it would
+after a name (lexical.md §7), or where it touches the type and a `>` closes it
+with no operand after:
+`x as? Box<Int> ?? b` casts, and `x as Int<4`, `x as Int < y` and
+`x as Int<y && z>w` compare. A union is in parentheses there, `u as? (Dog | Int)`,
 and so is a composition, `x is (A & B)`, unless it follows its `any`,
 `x as any A & B`; a reference's `&` touches its type, `x as Int&`.
 
@@ -2768,7 +2815,12 @@ be a `var`). A `mutating` member is called by the same rule: `c?.bump()`,
 `box?.items[0].bump()` and `p?.pair.0.bump()` change what the chain reaches
 where an assignment there would (S3041 where it would not). A chain is no
 `inout` argument: the call has one place to write, and a chain may reach none,
-so it is unwrapped first (`&p!.x`). Used as a value, the assignment is what was stored, wrapped:
+so it is unwrapped first (`&p!.x`). A `!` after a `?.` unwraps what the whole
+chain gives: `v?.p!.n` traps where `v` is none, and is a value read, not a
+place, so `v?.p!.n += 3` and `v?.items!.append(3)` are refused (S3010, S3041).
+Write `v?.p?.n += 3`, which does nothing where there is no value, or
+`v!.p!.n += 3`, which traps. What an object holds is changed through one as
+through any reference to it: `v?.object!.n = 1`. Used as a value, the assignment is what was stored, wrapped:
 none when nothing was.
 
 ```sable
@@ -3104,10 +3156,11 @@ attempt {
 
 The first trailing closure, written without a label, goes to the next
 parameter the arguments in parentheses left, labeled or not, passing over
-one with a default whose type is no function (Swift's forward scan):
+one with a default whose type is neither a function nor made from a closure
+(`FromExpression`, §21.2) (Swift's forward scan):
 `text.replacing(pattern) { match in … }` for `replacing(_ pattern:, with
 replacement:)`, and `scaled(3) { … }` for `scaled(_ x: Int, scale: Int = 2,
-by f: …)`. It passes over one with a default that does take a function, too,
+by f: …)`. It passes over one with a default that does take a closure, too,
 where the next parameter without a default takes one and would be left with
 nothing (SE-0286): `act("a") { … }` for `act(_ name: String, when: (() ->
 Bool)? = none, _ run: () -> Void)` is `run`. A variadic parameter, whose
@@ -3145,10 +3198,13 @@ Three constructs open with `{`, and the rule between them is:
    A closure after a call there is written in parentheses, the call's or ones
    around it: `if (items.contains { $0 > 1 }) { }`. One written without them is
    an error that says so (S1020), where what follows its `}` on the line shows
-   that it was meant for a closure.
+   that it was meant for a closure. The arms of a `match` are in its own
+   braces, so in one a brace is as it is anywhere else:
+   `if match a { case 1 => xs.contains { $0 > 1 } default => false } { }`.
 2. After a name (`Point {`, `Geo.Point {`), the contents decide: `{ }` or
    `{ ident: ...` is a **record literal**, anything else is a **trailing
-   closure**.
+   closure**. An `ident:` that labels a loop, `run { outer: for x in xs { } }`,
+   begins no field: `for`, `while`, `repeat` and `do` begin no value.
 3. Anywhere else a brace after an expression is a **trailing closure**:
    `items.filter { $0.isActive }`, `withLock(m) { ... }`.
 
@@ -3511,7 +3567,9 @@ awaited as the scope ends.
   group: `spawn` adds a child, `next()` and `for await` (`for try await`)
   give results in the order the children finish, `cancelAll()` cancels them,
   and the children the body leaves are awaited as it returns — canceled
-  first when a throwing body throws.
+  first when a throwing body throws. A child is kept until its result is
+  taken; `withDiscardingTaskGroup` (Sable.Concurrency) is for children that
+  give none, each let go of as it finishes.
 - Cancellation is cooperative: `task.cancel()` marks the task and its
   children; a task asks `Task.isCanceled` or `try Task.checkCancellation()`,
   a sleep it is in ends at once and throws `CancellationError`, and
@@ -3579,6 +3637,12 @@ awaited as the scope ends.
   which must be Sendable; a local function brings what it uses, and what the
   local functions it calls do, by the rules of a closure's captures. In an
   `unsafe` block the programmer vouches for what is shared.
+- In an `unsafe` block of an async closure, an assignment to an actor's state,
+  plain or compound, still runs on the actor, its read and its write
+  together, however the place is reached: `self.s.x += 1`, `self.o!.x += 1`,
+  `self.t.0.x += 1`, `self.xs[0] += 1`. A call of a `mutating` member
+  (`self.s.bump()`) does not: it runs where the task is, and is what the
+  programmer vouches for. Call a method of the actor's instead.
 - `@Sendable` is part of the function type, as `@escaping` is: `let g = start`
   has the type `(@escaping @Sendable () -> Void) -> Task<Void>`, a call of `g`
   checks its closure as a call of `start` does, and neither is a value of the
@@ -3715,6 +3779,12 @@ rebound along a list, to references that read, would be refused. `r.toOwned()`
 of any reference is what it refers to, copied into a value of its own; a
 value that holds references holds them still, rooted where they were, so
 returning one out of its region is refused as the reference would be.
+
+`region frame = pool { … }` makes a region for the block in the memory of
+`pool`, which is lent to it: as the block ends, what `frame` allocated is
+destroyed and `pool` is where it was. Until then `pool.alloc(…)` is refused
+(S3061), and an allocation in the same region by another name, a struct's
+field or a function that has it traps, in a release build too.
 
 A region is a value of the type `Region`, passed on (`in: arena`) and put in a
 struct, a tuple, an optional or an array as any other; what holds one, and what
@@ -3896,7 +3966,7 @@ written into the program as a constant is. A parameter may be an
 |---|---|---|
 | `@inline(always)` / `@inline(never)` | fn | Inlined at every call, or at none: SIL's inliner and LLVM's (`alwaysinline`, `noinline`); always does not inline a function into itself, nor one that throws |
 | `@vectorized` | fn | Compiled for the wider vectors a processor may have as well as the target's own — for AVX2 on x86-64 — and whichever the program is running on can run called: the same results, sooner. For a loop over `SIMD` vectors, or one that LLVM makes one of. Not inlined where it is called, and compiled once, as any function is, if it gives a vector to a function that is not inlined in it |
-| `@reassociate` | fn | Its floating-point additions, subtractions, multiplications and divisions may be regrouped (LLVM's `reassoc`), so that a float sum or dot product vectorizes with lanes of partial sums: results may differ in their last bits from the order written. Its own arithmetic only, not its closures' or its callees'; kept where it is inlined. Without it the order is the order written |
+| `@reassociate` | fn | Its floating-point additions, subtractions, multiplications and divisions may be regrouped (LLVM's `reassoc`), so that a float sum or dot product vectorizes with lanes of partial sums: results may differ in their last bits from the order written. Not a BF16's, which is computed as an F32 and rounded back after each operation. Its own arithmetic only, not its closures' or its callees'; kept where it is inlined. Without it the order is the order written |
 | `@inline_layout` | struct, union | Contiguous pointer-free layout |
 | `@noncopy` | struct, union | Move-only |
 | `@reflectable` | type | Conforms it to `Reflectable`: `TypeInfo.of` describes it |
@@ -4114,7 +4184,9 @@ public fn entry(_ argc: CInt, _ argv: RawPtr<RawPtr<CChar>>) -> CInt { return 0 
 `@extern("c")` alone takes the C name to be the function's, and
 `@export("name")` alone takes the language to be C. Either is a function of
 the module, not generic, not `async`, not throwing; an `@extern` one has no
-body (S3223). No two `@export`s of a program give one name, and none gives a
+body (S3223). C calls an `@export` function on whatever thread it is on, so one
+of the main actor's is an `unsafe fn` (S3223): that says that C calls it on the
+main thread alone, which nothing checks. No two `@export`s of a program give one name, and none gives a
 name of Sable's runtime or, in a program rather than a library, `main`
 (S3223). What crosses is passed by value and must be something C has the
 same way — an integer type (`I128` and `U128` are clang's `__int128`), `F32`,

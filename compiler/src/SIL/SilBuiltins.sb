@@ -240,13 +240,12 @@ public struct SilBuiltins {
     /// The kinds of a runtime call's result and parameters
     /// (runtimeCallKinds), or none for a builtin that is not one.
     public static fn runtimeCall(_ name: String) -> (result: Char, parameters: String)? {
-        for call in SilBuiltins.runtimeCallKinds {
-            if call.name == name {
-                return (result: call.kinds.at(0), parameters: call.kinds.slice(from: 2, to: call.kinds.count))
-            }
+        guard case .RuntimeCall(let index) = BuiltinOperation.named(name) else {
+            return none
         }
 
-        return none
+        let kinds = SilBuiltins.runtimeCallKinds[index].kinds
+        return (result: kinds.at(0), parameters: kinds.slice(from: 2, to: kinds.count))
     }
 
     /// The runtime calls, by name.
@@ -288,7 +287,7 @@ public struct SilBuiltins {
     /// on an array alone.
     public static let arrayOperations: String[] = [
         "array_empty", "array_count", "array_get", "array_get_borrowed", "array_get_in_bounds", "array_append", "array_set_unique", "array_element_addr", "array_element_addr_unique", "array_element_ref",
-        "array_make_unique", "array_set", "array_remove_last", "array_clear", "array_truncate", "array_slice", "array_slice_borrowed", "slice_of", "slice_of_borrowed", "array_of_slice",
+        "array_make_unique", "array_set", "array_remove_last", "array_clear", "array_truncate", "array_slice", "array_slice_borrowed", "slice_of", "slice_of_borrowed", "array_of_slice", "array_of_slice_read",
         "slice_of_take", "array_of_slice_take", "array_capacity", "array_reserve", "array_append_room", "array_store_slice", "array_lend_range", "array_return_range", "slice_lend_range",
         "slice_return_range", "array_end_lend", "slice_end_lend", "array_append_utf8", "array_append_repeating", "array_append_holes", "array_take", "array_take_or_copy", "array_append_all", "array_append_taken", "array_shares", "array_init_once",
         "array_unshare", "region_alloc", "fixed_repeating", "fixed_lend", "fixed_lend_slice", "fixed_lend_mut", "fixed_lend_mut_copy", "fixed_restore", "fixed_lend_end",
@@ -643,12 +642,12 @@ public struct SilBuiltins {
         // alone, and may be changed in place: an existential's box, before
         // a write through it (copy on write). Or of a struct that holds the
         // object and nothing else: a '@builtin' of the library's, on a value
-        // that copies on write. An array's buffer too, alone or as such a
+        // that copies on write. An array's or a slice's buffer too, alone or as such a
         // struct's one field, which an empty array has none of: unique.
         if name == "ref_is_unique" {
             if count == 1, let address = operands[0] as? AddressType {
                 let pointee = address.pointee
-                var unique = pointee is ClassType || pointee is ArrayType || pointee == .regionType
+                var unique = pointee is ClassType || pointee is ArrayType || pointee is SliceType || pointee == .regionType
                 if let holder = pointee as? StructType, holder.fields.count == 1 {
                     unique = holder.fields[0].type is ClassType || holder.fields[0].type is ArrayType
                 }
@@ -730,6 +729,15 @@ public struct SilBuiltins {
 
         if name == "raw_init" || name == "raw_init_unaligned" {
             return count == 2 && SilBuiltins.isInt(operands[0]) ? Signature([.int, operands[1]], .unit, consumed: [1]) : none
+        }
+
+        // Two places a call is given, which may not overlap.
+        if name == SharedStorage.apart {
+            return count == 2 && operands[0] is AddressType && operands[1] is AddressType ? Signature([operands[0], operands[1]], .unit) : none
+        }
+
+        if name == SharedStorage.referred {
+            return count == 1 && operands[0] is AddressType ? Signature([operands[0]], .unit) : none
         }
 
         // An address, as an integer: an actor's executor, as a hop names it.
@@ -1269,8 +1277,10 @@ public struct SilBuiltins {
             // whole of it, else a copy of its run. What a mutating member of
             // 'Element[:]' hands back to the array it was called on, and
             // 'toArray()'; an array, as a member of 'Element[:]' sees one, is
-            // the whole of its buffer.
-            case "array_of_slice" => {
+            // the whole of its buffer. Where the slice's buffer is in a frame,
+            // the elements are copied but for 'array_of_slice_read', whose
+            // array is read once and let go of (PromoteToStack.readOnce).
+            case "array_of_slice", "array_of_slice_read" => {
                 if let element = SilBuiltins.element(operands, 0, false) {
                     return Signature([operands[0]], ArrayType(element))
                 }
@@ -1312,7 +1322,7 @@ public struct SilBuiltins {
 
             let more = [
                 "access_begin_read", "access_begin_modify", "access_end", "access_check_read", "access_check_modify", HeldStorage.hold, HeldStorage.putBack, HeldStorage.holdWhole, HeldStorage.putBackWhole,
-                HeldStorage.kept, HeldStorage.keptWithAddresses, HeldStorage.keptView, HeldStorage.back,
+                SharedStorage.apart, SharedStorage.referred, HeldStorage.kept, HeldStorage.keptWithAddresses, HeldStorage.keptView, HeldStorage.back,
                 LentValues.begin, LentValues.ending, LentValues.check, LentValues.waiting, LentValues.waitingModify, LentValues.waitingEnd, "task_spawn", "task_wait", "task_release", "task_cancel",
                 "task_yield", "task_sleep", "task_drain", "task_handler_push", "task_blocking", "thread_start", "thread_loop", "thread_local_set", "task_local_push", "no_context",
                 "profile_count", "function_is", "closure_context", "closure_context_borrowed", "object_unmade", Coverage.builtin,
@@ -1492,30 +1502,12 @@ public struct SilBuiltins {
     /// reported or saturated, the floats' IEEE operations, their bits):
     /// pure, as none traps or has an effect.
     public static fn isNumericIntrinsic(_ name: String) -> Bool {
-        var separator = -1
-        var i = 0
-        for c in name {
-            if c == '_' {
-                separator = i
-            }
-
-            i += 1
+        if case .Intrinsic(_, _) = BuiltinOperation.named(name) {
+            return true
         }
 
-        if separator <= 0 {
-            return false
-        }
-
-        let suffix = name.slice(from: separator + 1, to: name.count)
-        return SilType.numbers.contains(where: { $0.description == suffix }) && SilBuiltins.numericIntrinsics.contains(name.slice(from: 0, to: separator))
+        return false
     }
-
-    static let numericIntrinsics: String[] = [
-        "count_leading_zeros", "count_trailing_zeros", "count_ones", "byte_swap", "bit_reverse", "rotate_left", "rotate_right",
-        "add_overflow", "sub_overflow", "mul_overflow", "add_saturating", "sub_saturating", "mul_high",
-        "sqrt", "floor", "ceil", "trunc", "next_up", "round", "round_even", "copysign", "minimum", "maximum", "remainder", "fma",
-        "scale", "exponent",
-    ]
 
     /// The builtins over type metadata and witness tables (docs/06 §6.2):
     /// what a type's metadata says, its value witnesses applied to a value —
@@ -1591,6 +1583,14 @@ public struct SilBuiltins {
             case "box_dynamic_type" => {
                 if count == 1 && operands[0] is ClassType {
                     return Signature([operands[0]], metadata)
+                }
+            }
+            // The object that a 'let' field of another holds, at the field's
+            // address: borrowed for as long as that other lives, which a
+            // borrow of the field need not be ended for (LendChoices).
+            case "object_kept" => {
+                if count == 1, let field = operands[0] as? AddressType, field.pointee is ClassType, field.pointee == result {
+                    return Signature([operands[0]], field.pointee)
                 }
             }
             case "box_held" => {
@@ -2497,11 +2497,11 @@ public struct SilBuiltins {
         add("task_local_pop", unit, [])
         add("task_local_find", int, [int])
 
-        // Emptying a region, all of it or back to a mark: what a
-        // 'region frame = pool' block took.
+        // Emptying a region; and 'region frame = pool': the region the block
+        // allocates in, the pool lent to it until that region's end.
         add("region_reset", unit, [.regionType])
-        add("region_push", unit, [.regionType])
-        add("region_pop", unit, [.regionType])
+        add("region_lend", .regionType, [.regionType])
+        add("region_end", unit, [.regionType])
         add("char_to_Int", int, [char])
         add("char_from_Int", .tuple([bool, char]), [int])
         add("char_is_digit", bool, [char])

@@ -1,0 +1,172 @@
+module Sable.Web.Logging
+
+import Sable.Concurrency
+import Sable.Diagnostics
+import Sable.Logging
+import Sable.Net.Http
+import Sable.Serialize
+import Sable.Time
+import Sable.Web
+import Sable.Web.Server
+
+/// The middleware that logs one event of each request, once it is
+/// answered (Serilog's `UseSerilogRequestLogging`): by default
+/// "HTTP {RequestMethod} {RequestPath} responded {StatusCode} in
+/// {Elapsed:.4} ms", with "RequestRoute" where routing chose a route,
+/// "RequestQuery" if the options say so, and what the request's handlers
+/// added to its `RequestLogContext`. Information, or Error for a status of
+/// 500 and up; the error of a request that threw is the event's, and the
+/// status what the client is sent for it. What
+/// the handlers log meanwhile carries "RequestMethod" and "RequestPath"
+/// (`LogContext`), for a pipeline enriched `FromContext`. The query is not
+/// logged unless asked, as it may hold what is secret.
+///
+/// ```sable
+/// let sink = InMemoryEventSink()
+/// let log = LoggerConfiguration().writeTo(sink).create()
+/// let app = WebApplication()
+/// app.use(RequestLoggingMiddleware(log, clock: TestClock()))
+/// app.get("/orders/{id}") { (context: RequestContext) in
+///     RequestLogContext.of(context).set("Customer", "ann")
+///     return "shipped"
+/// }
+/// _ = await app.handle(HttpServerRequest(.get, "/orders/7?token=secret"))
+/// log.flushNow()
+/// assert(sink.messages == ["HTTP \"GET\" \"/orders/7\" responded 200 in 0.0000 ms"])
+/// assert(sink.events[0].property("RequestRoute") == .Text("/orders/{id}") && sink.events[0].property("Customer") == .Text("ann"))
+/// ```
+@immutable
+public final class RequestLoggingMiddleware: Middleware {
+    public let log: LogPipeline
+    public let template: String
+    public let logQuery: Bool
+    let elapsed: @Sendable () -> Duration
+
+    /// Logging to the pipeline, the time taken by the clock.
+    public init<C: Clock>(_ log: LogPipeline, template: String = RequestLoggingMiddleware.defaultTemplate, logQuery: Bool = false, clock: C) {
+        self.log = log.forContext("Sable.Web.RequestLogging")
+        self.template = template
+        self.logQuery = logQuery
+        let start = clock.now()
+        elapsed = { clock.now().durationSince(start) }
+    }
+
+    /// Logging to the pipeline, the time taken by the monotonic clock.
+    public convenience init(_ log: LogPipeline, template: String = RequestLoggingMiddleware.defaultTemplate, logQuery: Bool = false) {
+        self.init(log, template: template, logQuery: logQuery, clock: MonotonicClock())
+    }
+
+    /// Serilog's.
+    public static let defaultTemplate: String = "HTTP {RequestMethod} {RequestPath} responded {StatusCode} in {Elapsed:.4} ms"
+
+    public async fn handle(_ context: RequestContext, next: Next) throws -> HttpResponse {
+        let start = elapsed()
+        let request = context.request
+        let added = RequestLogContext.of(context)
+        added.use(log.policy)
+        let scope = [LogProperty("RequestMethod", .Text(request.method.name)), LogProperty("RequestPath", .Text(request.path))]
+        var response = HttpResponse(.internalServerError)
+        do {
+            response = try await LogContext.push(scope) { try await next.run(context) }
+        } catch {
+            write(context, added, start, context.status(answering: error).code, LogError(error))
+            throw error
+        }
+
+        write(context, added, start, response.status.code, none)
+        return response
+    }
+
+    fn write(_ context: RequestContext, _ added: RequestLogContext, _ start: Duration, _ status: Int, _ error: LogError?) {
+        let level: Level = status >= 500 ? .Error : .Info
+        if !log.isEnabled(level) {
+            return
+        }
+
+        let request = context.request
+        var properties = [
+            LogProperty("RequestMethod", .Text(request.method.name)), LogProperty("RequestPath", .Text(request.path)), LogProperty("StatusCode", .Int(status)),
+            LogProperty("Elapsed", .Float(F64((elapsed() - start).totalNanoseconds) / 1e6)),
+        ]
+        if let route = context.request.route {
+            properties.append(LogProperty("RequestRoute", .Text(route)))
+        }
+
+        if logQuery && !request.query.isEmpty {
+            properties.append(LogProperty("RequestQuery", .Text(request.query)))
+        }
+
+        properties.append(contentsOf: added.properties(as: log.policy))
+        log.write(LogEvent(level: level, template: template, properties: properties, error: error))
+    }
+}
+
+/// What a request's handlers add to the event that `RequestLoggingMiddleware`
+/// logs of it (Serilog's `IDiagnosticContext`): the property of a name set
+/// last is the one kept. The masks and the limits of the middleware's
+/// pipeline (`DestructuringPolicy`) apply to what is set, before the
+/// middleware has the request too.
+///
+/// ```sable
+/// let context = RequestContext(HttpServerRequest(.get, "/"))
+/// RequestLogContext.of(context).set("Tenant", "t1")
+/// RequestLogContext.of(context).set("Items", 3)
+/// assert(RequestLogContext.of(context).properties.count == 2)
+/// ```
+@immutable
+public final class RequestLogContext: Sendable {
+    let kept: Mutex<RequestLogState> = Mutex(RequestLogState())
+
+    init() { }
+
+    /// The request's.
+    public static fn of(_ context: RequestContext) -> RequestLogContext {
+        if let existing = context.item("Sable.Web.Logging.RequestLogContext", as: RequestLogContext.self) {
+            return existing
+        }
+
+        let made = RequestLogContext()
+        context.setItem("Sable.Web.Logging.RequestLogContext", made)
+        return made
+    }
+
+    // What is set from now on is made by the policy.
+    fn use(_ policy: DestructuringPolicy) {
+        kept.withLock { $0.policy = policy }
+    }
+
+    /// The property, its value captured as a template's `{Name}`, or
+    /// `{@Name}` to destructure it.
+    public fn set<T: Serializable>(_ name: String, _ value: T, destructure: Bool = false) {
+        // The value encodes itself, which is code of its own: not in the lock.
+        let property = LogProperty(name, kept.withLock({ $0.policy }).destructure(value))
+        kept.withLock { state in
+            for i in 0..<state.all.count {
+                if state.all[i].property.name == name {
+                    state.all.remove(at: i)
+                    break
+                }
+            }
+
+            state.all.append((property: property, isStructured: destructure))
+        }
+    }
+
+    /// What was set, in order.
+    public var properties: LogProperty[] => properties(as: kept.withLock { $0.policy })
+
+    // The same, as the policy has it. What is to be text is made so here, as
+    // nothing in a text can be masked.
+    fn properties(as policy: DestructuringPolicy) -> LogProperty[] {
+        return kept.withLock({ $0.all }).map { (each) in
+            let property = each.property
+            let value = policy.revised(property.name, property.value, limiting: true) ?? property.value
+            return LogProperty(property.name, each.isStructured || value.isScalar ? value : .Text(value.render(format: "l")))
+        }
+    }
+}
+
+struct RequestLogState {
+    var all: (property: LogProperty, isStructured: Bool)[] = []
+    var policy: DestructuringPolicy = DestructuringPolicy()
+}

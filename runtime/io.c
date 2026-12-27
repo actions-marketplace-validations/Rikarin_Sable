@@ -269,22 +269,25 @@ static int compare_names(const void *a, const void *b) {
 // '.' and '..' left out.
 SableArray *sable_io_list_directory(const SableString *path) {
     char *name = c_string(path);
-    size_t count = 0;
-    char **names = list_directory(name, &count);
+    NameList list = { 0 };
+    bool read = list_directory(name, &list);
     free(name);
     SableArray *entries = NULL;
-    if (names == NULL) {
+    if (!read) {
         io_last_failed = true;
         return entries;
     }
 
-    qsort(names, count, sizeof(char *), compare_names);
-    for (size_t i = 0; i < count; i++) {
-        *(SableString **)sable_array_append_slot(&entries, &string_array_metadata) = make_ctext(names[i]);
-        free(names[i]);
+    if (list.count > 0) {
+        qsort(list.names, list.count, sizeof(char *), compare_names);
     }
 
-    free(names);
+    for (size_t i = 0; i < list.count; i++) {
+        *(SableString **)sable_array_append_slot(&entries, &string_array_metadata) = make_ctext(list.names[i]);
+        free(list.names[i]);
+    }
+
+    free(list.names);
     io_last_failed = false;
     return entries;
 }
@@ -402,6 +405,9 @@ SableArray *sable_panic_catch(void (*code)(void *), void *context) {
     point.globals = globals_making;
     point.handlers = handlers_running;
     point.lent = lent_places;
+    point.regions = NULL;
+    point.regions_outer = region_loans;
+    region_loans = &point.regions;
     point.trap_site = sable_trap_site;
     point.images = images_held();
     point.registering_image = registering_image;
@@ -411,6 +417,7 @@ SableArray *sable_panic_catch(void (*code)(void *), void *context) {
         panic_catches = &point;
         code(context);
         panic_catches = point.previous;
+        region_loans_close(&point.regions, point.regions_outer, false);
         return NULL;
     }
 
@@ -431,6 +438,7 @@ SableArray *sable_panic_catch(void (*code)(void *), void *context) {
         }
     }
 
+    region_loans_close(&point.regions, point.regions_outer, true);
     describing_as_it_was(point.describing, point.described_once);
 
     // Out of a plugin's start, or its globals' deinit.
@@ -456,6 +464,7 @@ SableArray *sable_panic_catch(void (*code)(void *), void *context) {
     panic_catches = &point;
     code(context);
     panic_catches = point.previous;
+    region_loans_close(&point.regions, point.regions_outer, false);
     return NULL;
 #endif
 }

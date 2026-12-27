@@ -1,7 +1,60 @@
-// Port of date-time.sb.
-[Benchmark("library/date-time")]
+// Port of date-time.sb. .NET writes a TimeSpan as a clock ("01:02:03.5"), so
+// the "duration" writes its parts as Sable does ("1h 2m 3.5s").
+[Benchmark("library/date-time", "round trip")]
+[Benchmark("library/date-time", "pattern")]
+[Benchmark("library/date-time", "duration")]
 static class LibraryDateTime {
-    public static string Run() {
+    public static Func<string> Setup(string what) => what switch {
+        "round trip" => RoundTrip,
+        "pattern" => Pattern,
+        _ => Duration,
+    };
+
+    static string Duration() {
+        checked {
+            long total = 0;
+            for (long i = 0; i < 100000; i++) {
+                total += Text(TimeSpan.FromMilliseconds(3723500 + i * 7919)).Length;
+            }
+
+            return total.ToString();
+        }
+    }
+
+    // A duration of a minute at least.
+    static string Text(TimeSpan duration) {
+        var text = new System.Text.StringBuilder(32);
+        var hours = duration.Ticks / TimeSpan.TicksPerHour;
+        if (hours > 0) { text.Append(hours).Append('h'); }
+
+        if (duration.Minutes > 0) {
+            if (hours > 0) { text.Append(' '); }
+
+            text.Append(duration.Minutes).Append('m');
+        }
+
+        var rest = duration.Ticks % TimeSpan.TicksPerMinute;
+        if (rest > 0) {
+            text.Append(System.Globalization.CultureInfo.InvariantCulture, $" {(double)rest / TimeSpan.TicksPerSecond:0.#######}s");
+        }
+
+        return text.ToString();
+    }
+
+    static string Pattern() {
+        checked {
+            long total = 0;
+            for (long i = 0; i < 100000; i++) {
+                var moment = DateTimeOffset.FromUnixTimeMilliseconds(946684800120 + i * 7919123);
+                var text = moment.ToOffset(TimeSpan.FromHours(1)).ToString("ddd yyyy-MM-dd HH:mm:ss.fff zzz", System.Globalization.CultureInfo.InvariantCulture);
+                total += text.Length + text[26];
+            }
+
+            return total.ToString();
+        }
+    }
+
+    static string RoundTrip() {
         checked {
             long total = 0;
             for (long i = 0; i < 200000; i++) {

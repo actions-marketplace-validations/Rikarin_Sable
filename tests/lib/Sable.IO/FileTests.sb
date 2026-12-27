@@ -876,6 +876,21 @@ fn aCopyThatFailsLeavesNothingWhereNothingWas(temp: TemporaryFiles) async throws
     try File.write(there, "before")
     expect((try? File.copy(from: from, to: there)) == none)
     expect(File.exists(there))
+
+    // What it was given of a private file is as private, and what is copied
+    // of an open one over a private file too (#6318).
+    for (source, before) in [(0o600, 0o644), (0o644, 0o600), (0o640, 0o604)] {
+        let secret = temp.path.appending("secret-\(source)")
+        try File.writeBytes(secret, pattern(40_000))
+        try File.setPermissions(secret, FilePermissions(mode: source))
+        try File.setPermissions(there, FilePermissions(mode: before))
+        try File.copy(from: secret, to: there)
+        expect(try File.metadata(there).permissions.mode == source)
+        try File.setPermissions(from, FilePermissions(mode: source))
+        try File.setPermissions(there, FilePermissions(mode: before))
+        expect((try? File.copy(from: from, to: there)) == none)
+        expect(try File.metadata(there).permissions.mode == 0o600)
+    }
 }
 #endif
 
@@ -889,6 +904,24 @@ fn contents(_ directory: FilePath) throws -> String {
 
     all.sort()
     return all.joined(separator: " ")
+}
+
+// The error of contents that could not be put in a file's place names the file
+// that was asked for, not the one that is written beside it.
+@test
+fn contentsThatCannotBeReplacedNameTheirFile(temp: TemporaryFiles) throws {
+    let taken = temp.path.appending("taken")
+    try Directory.create(taken)
+    let nowhere = temp.path.appending("missing").appending("file")
+    for path in [taken, nowhere] {
+        guard let error = expectThrows(IoError.self, "it replaced \(path)", { try File.replaceContents(path, "new", sync: false) }) else {
+            return
+        }
+
+        expect(error.description().contains("'\(path)'"), error.description())
+    }
+
+    assertEqual(try contents(temp.path), "taken=/")
 }
 
 // A replace that cannot be done loses no file, the backup from before it
