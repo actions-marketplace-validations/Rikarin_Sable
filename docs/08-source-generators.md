@@ -100,6 +100,24 @@ generator may then write `@json` where a generator is given declarations
 and parameters.
 Written anywhere else, they are S3093.
 
+An attribute that says a member is one for a query alone, as a relationship
+is, can mark it `@expressionOnly` (SYNTAX.md §21.2), so that the member's
+author need not write that too:
+
+```sable
+@generator("entity", members: ["key", "belongsTo"],
+    expressionOnly: ["belongsTo": "load it beside the row"])
+```
+
+Then `@belongsTo("customerId") var customer: Customer? => inQuery()` is what
+`@expressionOnly("load it beside the row")` on it as well would be: its use
+outside a closure read while compiling is S3217 with that message (`""` for
+none), in every package that sees the member. Each name is one of `members:`,
+said once (S3230). The attribute then goes on a function or a computed
+property alone, and is S3093 on anything else. An `@expressionOnly` written on
+the member itself comes first. Of two generators that read one attribute, the
+package's own is taken, then its dependencies' in the order of the manifest.
+
 ## 8.2 Which declarations a generator sees
 
 A generator runs over two kinds of package:
@@ -497,8 +515,21 @@ The language server runs a package's generators as `sable check` does, and
 compiles their output with the package. It runs its dependencies' generators
 too, on their files as they are in the editor, so a change to a dependency
 shows in the packages that use it without a reload. Go-to-definition on a
-generated member opens the file under `target/generated/`. A generator's
-message is reported where it points, in the file being edited.
+generated member opens the file under `target/generated/`, or the input it was
+copied from. A generator's message is reported where it points, in the file
+being edited.
+
+An input (`generatorInputs`) that an editor opens in the server, a markup file
+with code in it, is not read as Sable. The generators are run on its text as it
+is open, and what they say they copied from it (`SourceMapping.copied`, §8.4)
+is code of the document: its errors and warnings are shown there, its names are
+colored, and completion, hover, go to definition, references, highlights,
+signature help and rename work at a place in it, their answers in the document's
+own lines and columns (#6498). Of the rest nothing is said, nor is anything
+answered that is of a whole source (its symbols, its folding, formatting), so
+that a server for the markup may be asked beside this one. A generator that
+copies an expression only once it parses leaves nothing to complete in it: copy
+what is written as it is, an unfinished `den.` included.
 
 A package's `generators/` directory is a project of its own. Its files are
 checked against §8.5 as they are edited. Each case under
