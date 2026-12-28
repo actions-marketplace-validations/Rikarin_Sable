@@ -776,3 +776,23 @@ r 2
 t 8
 u 8
 x 8
+//=== a-nested-type-s-own-type-parameter-hides-one-around-it
+s ["s"] 4 ["s", "s"]
+true
+3 u w
+1 String
+//=== an-overload-whose-where-clause-cannot-hold-is-left-out
+12 123
+(Int, String), Bool
+(Int, String, F64), Bool
+Int, Bool
+String, Bool
+array of Int
+optional Int
+dictionary of Int, String
+function of Int, String
+function of two Int, String
+chain of an array of Int
+chain of an optional Int
+2 3 3 2
+2 3 3

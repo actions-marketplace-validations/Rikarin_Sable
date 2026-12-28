@@ -141,15 +141,24 @@ A doc example's code is the body of a test function (`sable test --doc`), so
 what it declares is local, and a local declaration is given to no generator
 (S3093). A declaration with a generator's attribute that has its lines to
 itself in an example is the exception: it is lifted out of the example's
-test to the top level of the example's module, on the lines it was written
-on, and given to the declaration generators as a test file's would be. A
-package generator, run over the package's own files, is not given it, and
+test to the top level of a module, on the lines it was written on, and given
+to the declaration generators as a test file's would be. The example is then a
+module of its own, which imports the one documented: two examples may each
+declare an `Order`, and such an example sees what is `public` and what is
+`package`, as its reader does, where any other sees the module's internal
+declarations too. A package generator, run over the package's own files, is not given it, and
 is not run again for the examples.
 
 If two generators visible to one package share a name, that is an error
 (S3230). It is also an error for a generator to take the name of a built-in
 attribute (`derive`, `inline`, `test`, and the others in SYNTAX.md §22),
 because the attribute would then mean two things.
+
+A library generator may be compiled with files of the library as well as its
+own, where both read the same text: `@localizable` reads Fluent files with the
+reader the program has (`FluentParser.sb` of Sable.Localization), so that a
+file one takes the other does. `LibraryGenerators.shared` names them. They
+import nothing, and are held to §8.5's rules as any file of a generator is.
 
 ## 8.3 What a generator is given
 
@@ -159,7 +168,7 @@ not the compiler's symbols:
 | Member | What it is |
 |---|---|
 | `keyword` | How it is declared: `"struct"`, `"class"`, `"actor"`, `"union"`, `"enum"`, `"protocol"` or `"fn"` |
-| `name` | Its name, as declared (`typeName` adds a type's generic parameters) |
+| `name` | Its name, as declared but for the backticks of a keyword, which `keywordEscaped()` puts back (`typeName` adds a type's generic parameters) |
 | `container` | For a nested type or a method, the type it is in, as `Outer.Inner`; otherwise `""` |
 | `moduleName` | The module of the file it is in |
 | `isPublic`, `isStatic` | Its modifiers |
@@ -172,7 +181,7 @@ not the compiler's symbols:
 | `attributes` | Every attribute on the declaration, each an `AttributeUse` |
 | `type`, `supertypes` | A type as a `TypeRef`, with its generic parameters as its arguments, and what it derives from and conforms to, with theirs |
 | `constraints` | What a type's generic parameters must be: each `parameter`, and the `type` |
-| `initializers`, `methods` | A type's own, each a `Member`: name, modifiers, effects, parameters, what it returns, its attributes, whether it is `mutating` (`isMutating`), what it says it throws (`thrown`) and its own generic parameters (`typeParameters`). With no initializer declared, the memberwise one. A protocol's `methods` are its requirements and those of the protocols it refines, each with the protocol it is from (`declaredIn`); an initializer, operator or subscript it requires is among them, by its `keyword` |
+| `initializers`, `methods` | A type's own, each a `Member`: name, modifiers, effects, parameters, what it returns, its attributes, whether it is `mutating` (`isMutating`) or `consuming` (`isConsuming`), what it says it throws (`thrown`) and its own generic parameters (`typeParameters`). With no initializer declared, the memberwise one. A protocol's `methods` are its requirements and those of the protocols it refines, each with the protocol it is from (`declaredIn`); an initializer, operator or subscript it requires is among them, by its `keyword` |
 | `properties` | Every property a type declares, not its extensions': stored and computed, static and not, each a `Member` with its `keyword` (`"var"`, `"let"` or `"const"`), `isStatic`, `isComputed`, `isSettable` (where it can be read: `private(set)` is not), its type as `returned`, and its attributes. A protocol's required properties (`"var"`, with their type as `returned` and `isSettable`) and associated types (`"associatedtype"`), those of the protocols it refines among them |
 | `isFinal` | Whether nothing derives from it |
 | `packageName` | A dependency's declaration's package (§8.1, `with:`), or `""` |
@@ -335,7 +344,8 @@ checked the same way:
   without a seed, and no `Platform`: the machine that runs a generator is not
   the one its output is for. What hashes without a name for it, a
   dictionary's keys, does so with one seed while compiling, and a dictionary
-  and a set are gone through in the order they were filled. A runtime call
+  and a set are gone through in an order that is the same every time (that
+  of insertion, as long as nothing is removed). A runtime call
   that would ask the system for anything stops the run (S3231).
 - **No conditional compilation.** No `#if` in a generator file. Code that
   depends on the platform belongs in the generated output, behind its own

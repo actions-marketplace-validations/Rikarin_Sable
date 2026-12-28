@@ -579,13 +579,62 @@ extension Binder {
             return none
         }
 
-        for member in type.members(named: parameter.name) {
-            if let field = member as? FieldSymbol, field.hasInitializer {
-                return field
+        return Binder.storedField(type, parameter.name).flatMap { $0.hasInitializer ? $0 : none }
+    }
+
+    /// The field of a struct that its memberwise initializer takes by a
+    /// name: a property's storage by the property's.
+    static fn storedField(_ type: NamedTypeSymbol, _ name: String) -> FieldSymbol? {
+        for member in type.members(named: name) {
+            if let field = member as? FieldSymbol, !field.isStatic {
+                return field.backingField ?? field
             }
         }
 
         return none
+    }
+
+    /// Whether a function is a struct's memberwise initializer, which the
+    /// compiler wrote.
+    static fn isMemberwise(_ function: FunctionSymbol) -> Bool {
+        return function.isSynthesized && function.functionKind == .Initializer && (function.containingSymbol as? NamedTypeSymbol)?.typeKind == .Struct
+    }
+
+    /// The first field of those a memberwise initializer takes that is not
+    /// seen here, of the ones it must be given, or of all: it is the
+    /// struct's own, so another gives it no value (#2658).
+    fn unseenField(_ memberwise: FunctionSymbol, required: Bool) -> FieldSymbol? {
+        guard let type = memberwise.containingSymbol as? NamedTypeSymbol else {
+            return none
+        }
+
+        for parameter in memberwise.parameters where !required || !parameter.hasDefaultValue {
+            if let stored = Binder.storedField(type, parameter.name) {
+                let field = stored.backedProperty ?? stored
+                if !isAccessible(field) {
+                    return field
+                }
+            }
+        }
+
+        return none
+    }
+
+    /// Reports an argument given for a field that is not seen here: the
+    /// initializer leaves such a one to its initial value.
+    fn checkSeesFields(_ memberwise: FunctionSymbol, _ slots: Int[], _ arguments: BoundExpression[]) {
+        guard Binder.isMemberwise(memberwise), let type = memberwise.containingSymbol as? NamedTypeSymbol else {
+            return
+        }
+
+        for i in 0..<arguments.count where slots[i] < memberwise.parameters.count {
+            if let stored = Binder.storedField(type, memberwise.parameters[slots[i]].name) {
+                let field = stored.backedProperty ?? stored
+                if !isAccessible(field) {
+                    error(.ERR_NotAccessible, arguments[i].syntax.span, "'\(field.name)' is \(Visibility.describe(field, field.declaredAccessibility)), so it is given no value here: '\(type.name)' is made with its initial value, or by an 'init' that '\(type.name)' declares")
+                }
+            }
+        }
     }
 
     /// An argument not bound yet that does not fit a parameter of the
@@ -610,7 +659,7 @@ extension Binder {
         }
 
         if KeyPathExpressionSyntax.cast(node) != none {
-            if let named = target as? NamedTypeSymbol, named.typeKind != .Protocol, named.name != "KeyPath", Binder.madeFrom(named) == none {
+            if let named = target as? NamedTypeSymbol, named.typeKind != .Protocol, named.name != "KeyPath", named.name != "FieldPath", Binder.madeFrom(named) == none {
                 return "a key path"
             }
 
@@ -904,14 +953,23 @@ extension Binder {
         return cost
     }
 
-    /// A key path type's root and value.
+    /// A key path type's root and value, a field path's too.
     fn keyPathArguments(_ type: TypeSymbol?) -> (root: TypeSymbol, value: TypeSymbol)? {
         let unwrapped = (type as? OptionalTypeSymbol)?.underlyingType ?? type
-        guard let named = Binder.expand(unwrapped) as? NamedTypeSymbol, named.typeArguments.count == 2, let keyPath = core.keyPath, named.originalDefinition === keyPath else {
+        guard let named = Binder.expand(unwrapped) as? NamedTypeSymbol, named.typeArguments.count == 2, named.originalDefinition === core.keyPath || named.originalDefinition === core.fieldPath else {
             return none
         }
 
         return (root: named.typeArguments[0], value: named.typeArguments[1])
+    }
+
+    /// Whether a type is Sable.Core's 'FieldPath'.
+    fn isFieldPath(_ type: TypeSymbol?) -> Bool {
+        guard let fieldPath = core.fieldPath, let named = Binder.expand(type) as? NamedTypeSymbol else {
+            return false
+        }
+
+        return named.originalDefinition === fieldPath
     }
 
     // -----------------------------------------------------------------------
@@ -1109,10 +1167,10 @@ extension Binder {
             inferFromContext(outer.apply(function.returnType), expected, outer, inferrable, &map)
         }
 
-        Binder.inferFromSameTypeRequirements(function, outer, inferrable, &map)
+        inferFromSameTypeRequirements(function, outer, inferrable, &map)
         Binder.inferFromConformances(function, outer, inferrable, &map)
         if !elementLiterals.isEmpty && settleElementLiterals(elementLiterals, outer, inferrable, &map, last: false) {
-            Binder.inferFromSameTypeRequirements(function, outer, inferrable, &map)
+            inferFromSameTypeRequirements(function, outer, inferrable, &map)
         }
 
         if !literals {
@@ -1133,7 +1191,7 @@ extension Binder {
         }
 
         if literals && !elementLiterals.isEmpty && settleElementLiterals(elementLiterals, outer, inferrable, &map, last: true) {
-            Binder.inferFromSameTypeRequirements(function, outer, inferrable, &map)
+            inferFromSameTypeRequirements(function, outer, inferrable, &map)
         }
 
         if literals && voids && Binder.anyUnsettled(inferrable, map) {
@@ -1145,7 +1203,7 @@ extension Binder {
         // What only a literal settled says the rest: 'init(each a: A) where
         // B == A[]' of 'Two(each: 8)'.
         if !(literalWanted.isEmpty && unsaidResults.isEmpty) && Binder.anyUnsettled(inferrable, map) {
-            Binder.inferFromSameTypeRequirements(function, outer, inferrable, &map)
+            inferFromSameTypeRequirements(function, outer, inferrable, &map)
         }
 
         inferFromGenericNames(generics, inferrable, &map)
@@ -1391,6 +1449,7 @@ extension Binder {
             thrownType: type.thrownType.map { substitution.apply($0) }
         )
         made.inOutParameters = type.inOutParameters
+        made.consumingParameters = type.consumingParameters
         made.escapingParameters = type.escapingParameters
         made.sendableParameters = type.sendableParameters
         return made
@@ -1484,7 +1543,7 @@ extension Binder {
     /// What a 'where A == B' says of a parameter the arguments left open,
     /// once the other side is known: 'init<E>(grouping: E[:]) where Value
     /// == E[]' makes Value from E.
-    static fn inferFromSameTypeRequirements(
+    fn inferFromSameTypeRequirements(
         _ function: FunctionSymbol,
         _ outer: TypeSubstitution,
         _ inferrable: TypeParameterSymbol[],
@@ -1513,9 +1572,9 @@ extension Binder {
                 } else if Binder.mentionsUnsettled(r, inferrable, map) && !Binder.mentionsUnsettled(l, inferrable, map) {
                     // 'where S.Element == (Key, Value)': the known side's
                     // parts are the open side's.
-                    _ = TypeSubstitution.unify(r, l, inferrable, &map)
+                    unifyParts(r, l, inferrable, &map)
                 } else if Binder.mentionsUnsettled(l, inferrable, map) && !Binder.mentionsUnsettled(r, inferrable, map) {
-                    _ = TypeSubstitution.unify(l, r, inferrable, &map)
+                    unifyParts(l, r, inferrable, &map)
                 }
             }
 
@@ -1523,6 +1582,72 @@ extension Binder {
                 return
             }
         }
+    }
+
+    /// What the parts of a type that is known say of an open one's: as it
+    /// is, then as the requirements in force here have it, which make an R
+    /// the '(Int, String)' it is in 'extension Chain where R == (Int, String)'.
+    fn unifyParts(_ open: TypeSymbol, _ known: TypeSymbol, _ inferrable: TypeParameterSymbol[], _ map: inout Dictionary<TypeParameterSymbol, TypeSymbol>) {
+        _ = TypeSubstitution.unify(open, known, inferrable, &map)
+        if Binder.mentionsUnsettled(open, inferrable, map) {
+            _ = TypeSubstitution.unify(open, conversions.equivalence.canonical(known), inferrable, &map)
+        }
+    }
+
+    /// Whether two types may be the same one once what 'isOpen' finds open in
+    /// them is settled: a '(Int, String, Bool)' is no '(Int, A)', whatever A
+    /// is. True where their shapes do not tell.
+    fn mayBeSame(_ left: TypeSymbol, _ right: TypeSymbol, _ isOpen: (TypeSymbol) -> Bool) -> Bool {
+        if TypeSubstitution.containsError(left) || TypeSubstitution.containsError(right) {
+            return true
+        }
+
+        let leftOpen = isOpen(left)
+        let rightOpen = isOpen(right)
+        if !leftOpen && !rightOpen {
+            return conversions.equivalence.areSame(left, right)
+        }
+
+        // A parameter, or what is read through one, may be anything, and a
+        // union of one, 'A | Int', any type that is in it.
+        for (type, open) in [(left, leftOpen), (right, rightOpen)] where open {
+            if AssociatedTypes.isAbstract(type) || type is StructuralUnionTypeSymbol {
+                return true
+            }
+        }
+
+        let l = leftOpen ? left : conversions.equivalence.canonical(left)
+        let r = rightOpen ? right : conversions.equivalence.canonical(right)
+        if l.kind != r.kind {
+            return false
+        }
+
+        if let one = l as? NamedTypeSymbol, let other = r as? NamedTypeSymbol, one.originalDefinition !== other.originalDefinition {
+            return false
+        }
+
+        if let one = l as? ArrayTypeSymbol, let other = r as? ArrayTypeSymbol {
+            if one.arrayKind != other.arrayKind {
+                return false
+            }
+
+            if let count = one.capacity, let otherCount = other.capacity, count != otherCount {
+                return false
+            }
+        }
+
+        if let one = l as? FunctionTypeSymbol, let other = r as? FunctionTypeSymbol {
+            return one.parameterTypes.count == other.parameterTypes.count && mayBeSame(one.returnType, other.returnType, isOpen)
+                && zip(one.parameterTypes, other.parameterTypes).allSatisfy({ self.mayBeSame($0.0, $0.1, isOpen) })
+        }
+
+        if l is NamedTypeSymbol || l is ArrayTypeSymbol || l is OptionalTypeSymbol || l is TupleTypeSymbol || l is MetatypeTypeSymbol || l is ReferenceTypeSymbol {
+            let parts = l.componentTypes
+            let others = r.componentTypes
+            return parts.count == others.count && zip(parts, others).allSatisfy({ self.mayBeSame($0.0, $0.1, isOpen) })
+        }
+
+        return true
     }
 
     /// Whether a type still mentions a parameter nothing has settled.
@@ -1563,7 +1688,7 @@ extension Binder {
         }
 
         var here = map
-        Binder.inferFromSameTypeRequirements(function, outer, inferrable, &here)
+        inferFromSameTypeRequirements(function, outer, inferrable, &here)
         for parameter in ownerTypeParameters where here[parameter] == none {
             for i in 0..<arguments.count {
                 if i < slots.count && slots[i] < function.parameters.count && TypeSubstitution.mentions(outer.apply(function.parameters[slots[i]].type), parameter) {
@@ -2222,7 +2347,7 @@ extension Binder {
             }
 
             // Two modules each give the type one: this file's own module's.
-            if let own = Visibility.ownOf(current, candidate, scope) {
+            if let own = Visibility.ownOf(current, candidate, scope, compilation) {
                 if own === candidate {
                     best = candidate
                     ambiguous = false
@@ -2837,7 +2962,21 @@ extension Binder {
         for requirement in function.sameTypeRequirements {
             let leftType = substitution.apply(requirement.left)
             let rightType = substitution.apply(requirement.right)
-            if isOpen(leftType) || isOpen(rightType) || TypeSubstitution.containsError(leftType) || TypeSubstitution.containsError(rightType) {
+            if TypeSubstitution.containsError(leftType) || TypeSubstitution.containsError(rightType) {
+                continue
+            }
+
+            // What is open yet is asked once it is settled, but for what no
+            // type would make so: 'R == (Int, A)' where R has three parts.
+            let leftOpen = isOpen(leftType)
+            let rightOpen = isOpen(rightType)
+            if leftOpen || rightOpen {
+                if !mayBeSame(leftType, rightType, isOpen) {
+                    let (asked, here) = rightOpen ? (requirement.left, leftType) : (requirement.right, rightType)
+                    return "it requires '\(requirement.left.toDisplayString()) == \(requirement.right.toDisplayString())', "
+                        + "and here '\(asked.toDisplayString())' is '\(here.toDisplayString())'"
+                }
+
                 continue
             }
 

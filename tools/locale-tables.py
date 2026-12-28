@@ -4,6 +4,8 @@
     python3 -I tools/locale-tables.py [--icu <prefix>] [--all]
     python3 -I tools/locale-tables.py --cldr <directory>
     python3 -I tools/locale-tables.py --names <directory>
+    python3 -I tools/locale-tables.py --compact <directory>
+    python3 -I tools/locale-tables.py --counted <directory>
 
 The data is the Unicode CLDR's, read through the C API of an ICU that is
 already on the machine: an unmodified ICU4C with its data, as Homebrew's and
@@ -58,8 +60,8 @@ sort as unassigned.
 - collationTailoring: for a collation, a line per string: the string's
   length (1), its code points (4 each), its elements (8 each). Then
   collationReorder: the runs of primaries (first, after the last, 4 each) in
-  their order, where a locale puts its own script first. collationSettings:
-  'shifted', 'backwards', 'upper'.
+  their order, where a locale puts its own script first. collations: each
+  by name, 'name=settings', which are 'shifted', 'backwards', 'upper'.
 
 --cldr writes lib/Sable.Globalization/CalendarTables.sb alone, from the
 CLDR's own JSON rather than ICU: <directory> is the cldr-json release of the
@@ -80,7 +82,13 @@ run. It holds, for LocaleTables.sb's locales (its localeTags):
   not find it the same, and every field is checked after.
 - calendarPreferences (a region's calendar where it is not the
   Gregorian), regionHours (the hours a region writes first, where they are
-  not 'H'), japaneseEraStarts and calendarCldrVersion.
+  not 'H'), regionWeeks (the day a region's weeks begin on, weekData.json's
+  firstDay, where it is not Monday), regionWeekends and regionMinimumDays
+  (the same file's, where they are not Saturday and Sunday, and 1),
+  rightToLeftScripts (scriptMetadata.json's rtl), rightToLeftLanguages (those
+  whose likely script is one of them, and '<language>-<region>' where that
+  is so there alone, or everywhere but there), japaneseEraStarts and
+  calendarCldrVersion.
 
 LunarCalendarTables.sb is tools/calendar-tables.mjs's.
 
@@ -102,6 +110,38 @@ under another has only what differs from what its parent's give, a line
 each region's currency now: the first in currencyData.json's list without
 an end that is tender. Every name is checked after as Locale+Names.sb finds
 it.
+
+--compact writes lib/Sable.Globalization/CompactTables.sb alone, from the same
+JSON (cldr-core and cldr-numbers-full): for LocaleTables.sb's locales and
+the root, how compact notation writes a number, a compact<Tag> record,
+indexed as LocaleTables.sb's are by compactRecord, with a line each for
+short words ('short'), long ones ('wide') and money ('money', the short
+ones, the only ones the CLDR has). A line has '<power of ten>:pattern', '|'
+between them, from a thousand on; a power that is not there goes on from
+the one before with a digit more ("0K", "00K"), and "0" is a number written
+as it is. A pattern is that of the plural category 'other', and after a ';'
+each that differs, 'few=pattern', '1=pattern' being that of just 1; one
+without a 0 is written without the number ("mille"). A line
+is written only where the locale's parents (recordChain) do not have it the
+same, and every line is checked after. The CLDR's patterns for a currency
+of letters ('-alt-alphaNextToNumber') are left out: the library puts the
+space there itself.
+
+--counted writes lib/Sable.Globalization/CurrencyFormTables.sb and
+UnitTables.sb alone, from the same JSON (cldr-core, cldr-numbers-full and
+cldr-units-full): what is written beside an amount of money or of a unit, in
+each plural category. A value is the form of 'other', and after a ';' each
+that differs, by the category's first letter: how many characters are kept of
+the first form (a digit of base 32) and what comes after them, "US dollars;o9"
+being "US dollar" of one. A currencyForms<Tag> record, indexed as
+LocaleTables.sb's are by currencyFormRecord, has a line for each currency of
+nameCurrencies and 'p', what joins the number, '~', and the name, '^'. A
+units<Tag> record, by unitRecord, has lines '<width>.<unit>=forms', the width
+'s', 'n' or 'w' and the number a '~'; '<width>./<unit>', what a unit is written
+after which it is per this one; and '<width>.per', which joins two units,
+'~' and '^'. The units are ECMA-402's. A line is written only where the locale's
+parents (recordChain), and then for 'n' the lines of 's', do not have it the
+same, and every line is checked after.
 
 What is left out: Han orders other than the root's (pinyin, stroke, JIS,
 Hanja), whose tailorings are tens of thousands of characters; search
@@ -444,6 +484,29 @@ def write_calendars(base):
     hours = read_json(supplemental, "timeData.json")["supplemental"]["timeData"]
     default_hour = hours["001"]["_allowed"].split()[0]
     allowed = [f"{r}={h['_allowed'].split()[0]}" for r, h in sorted(hours.items()) if h["_allowed"].split()[0] != default_hour]
+    # 'GB-alt-variant' is another opinion of a region, which ICU leaves out too.
+    weeks = read_json(supplemental, "weekData.json")["supplemental"]["weekData"]["firstDay"]
+    assert weeks["001"] == "mon"
+    first_days = [f"{r}={d}" for r, d in sorted(weeks.items()) if d != "mon" and "-" not in r]
+    week = read_json(supplemental, "weekData.json")["supplemental"]["weekData"]
+    world = (week["weekendStart"]["001"], week["weekendEnd"]["001"])
+    assert world == ("sat", "sun") and week["minDays"]["001"] == "1"
+    weekends = {r: (week["weekendStart"].get(r, world[0]), week["weekendEnd"].get(r, world[1]))
+                for r in week["weekendStart"].keys() | week["weekendEnd"].keys()}
+    weekends = [f"{r}={a}-{b}" for r, (a, b) in sorted(weekends.items()) if (a, b) != world]
+    minimum_days = [f"{r}={n}" for r, n in sorted(week["minDays"].items()) if n != "1"]
+    scripts = read_json(base, "cldr-core", "scriptMetadata.json")["scriptMetadata"]
+    right_to_left = sorted(s for s, about in scripts.items() if about.get("rtl") == "YES")
+    likely = {k: v.split("-")[1] for k, v in
+              read_json(supplemental, "likelySubtags.json")["supplemental"]["likelySubtags"].items()}
+    languages = []
+    for tag, script in sorted(likely.items()):
+        parts = tag.split("-")
+        is_ours = script in right_to_left
+        if len(parts) == 1 and is_ours and tag != "und":
+            languages.append(tag)
+        elif len(parts) == 2 and len(parts[1]) != 4 and is_ours != (likely.get(parts[0]) in right_to_left):
+            languages.append(tag)
     version = read_json(base, "cldr-core", "package.json")["version"]
 
     notice = open(os.path.join(base, "LICENSE"), encoding="utf-8").read()
@@ -454,6 +517,15 @@ def write_calendars(base):
     out.append(f"/// The version of the Unicode CLDR the calendars' data is from.\nconst calendarCldrVersion = \"{version}\"\n\n")
     out.append("// A region's calendar, where it is not the Gregorian.\n" + block("calendarPreferences", preferred) + "\n")
     out.append(f"// The hours a region writes first ('C'), where they are not '{default_hour}'.\n" + block("regionHours", allowed) + "\n")
+    out.append("// The day a region's weeks begin on, where it is not Monday.\n" + block("regionWeeks", first_days) + "\n")
+    words = lambda items: [" ".join(items[i:i + 16]) for i in range(0, len(items), 16)]
+    out.append("// The first and last day of a region's weekend, where they are not Saturday and Sunday.\n"
+               + block("regionWeekends", weekends) + "\n")
+    out.append("// The fewest days of a year its first week has in a region, where they are more than one.\n"
+               + block("regionMinimumDays", minimum_days) + "\n")
+    out.append("// The scripts written from right to left.\n" + block("rightToLeftScripts", words(right_to_left)) + "\n")
+    out.append("// The languages written in one of them, and, after a language with a region, those that\n"
+               "// are written the other way there than elsewhere.\n" + block("rightToLeftLanguages", words(languages)) + "\n")
     out.append(f"// The days the Japanese eras from Meiji (232) begin on, since 1970-01-01.\n"
                f"const japaneseEraStarts: Int[{len(starts)}] = [{', '.join(map(str, starts))}]\n\n")
     var = lambda tag: "calendars" + "".join(p.capitalize() for p in tag.split("-"))
@@ -610,6 +682,206 @@ def write_names(base):
     print(path, os.path.getsize(path), len(languages), len(regions), len(scripts), len(currencies))
 
 
+# ---- Compact notation, from the CLDR's JSON ----------------------------------
+
+def compact_line(formats):
+    """A line of a compact record, of the CLDR's '1000-count-one' patterns."""
+    powers = {}
+    for key, pattern in formats.items():
+        if "-alt-" in key:
+            continue
+        number, category = key.split("-count-")
+        assert not set(pattern) & set("|;:=\n"), pattern
+        powers.setdefault(len(number) - 1, {})[category] = pattern
+    assert sorted(powers) == list(range(3, max(powers) + 1)), powers
+    steps, before = [], None
+    for power, forms in sorted(powers.items()):
+        forms = {c: p for c, p in forms.items() if c == "other" or p != forms["other"]}
+        # The zeros are as many for each: one number is written, or, for a
+        # word that says it is one of them ("mille"), none.
+        assert {p.count("0") for p in forms.values()} - {0} == {forms["other"].count("0")}, forms
+        assert forms["other"] != "0" or len(forms) == 1, forms
+        plain = forms["other"] == "0"
+        if before is None or forms != (before if plain else {c: re.sub("0+", lambda m: m.group() + "0", p) for c, p in before.items()}):
+            steps.append(f"{power}:" + ";".join([forms["other"]] + [f"{c}={p}" for c, p in forms.items() if c != "other"]))
+        before = forms
+    return "|".join(steps)
+
+
+def json_locales():
+    """LocaleTables.sb's locales, and what gives each one's chain: itself, its
+    parents and the root, as recordChain in CalendarData.sb."""
+    lib = os.path.join(ROOT, "lib/Sable.Globalization")
+    tables = open(os.path.join(lib, "LocaleTables.sb"), encoding="utf-8").read()
+    tags = re.search(r'const localeTags = """\n([^"]*)"""', tables).group(1).split()
+    parents_text = open(os.path.join(lib, "ParentLocaleTables.sb"), encoding="utf-8").read()
+    parents = dict(re.findall(r"^    (\S+)=(\S+)$", re.search(r'const parentLocales = """\n(.*?)"""', parents_text, re.S).group(1), re.M))
+
+    def chain_of(tag):
+        chain, at = [], tag
+        while at != "und":
+            if at in tags:
+                chain.append(at)
+            at = parents.get(at) or (at.rsplit("-", 1)[0] if "-" in at else "und")
+        return chain + ["und"]
+
+    return tags, chain_of
+
+
+def write_records(base, flag, name, doc, function, prefix, tags, emitted):
+    """A file of a record of lines for each locale and the root, those that
+    have none left out."""
+    version = read_json(base, "cldr-core", "package.json")["version"]
+    notice = open(os.path.join(base, "LICENSE"), encoding="utf-8").read()
+    out = [f"module Sable.Globalization\n\n// Generated by tools/locale-tables.py {flag} from CLDR {version}'s JSON; do\n"
+           "// not edit. The script says how these tables are laid out, and how to\n"
+           "// regenerate them. The data is under the Unicode License, whose notice goes\n// with it:\n//\n"
+           + "".join(("// " + l).rstrip() + "\n" for l in notice.strip().split("\n")) + "\n"]
+    var = lambda tag: prefix + "".join(p.capitalize() for p in tag.split("-"))
+    out.append(f"{doc}\nfn {function}(at index: Int) -> String {{\n")
+    out.append(matched([(i, var(t)) for i, t in enumerate(tags) if emitted[t]], "index", f'index < {len(tags)} ? "" : {var("und")}'))
+    for tag in tags + ["und"]:
+        if emitted[tag]:
+            out.append(block(var(tag), [f"{k}={line}" for k, line in emitted[tag].items()]) + "\n")
+    path = os.path.join(ROOT, "lib/Sable.Globalization", name)
+    open(path, "w", encoding="utf-8", newline="\n").write("".join(out).rstrip() + "\n")
+    print(path, os.path.getsize(path))
+
+
+def write_compact(base):
+    """CompactTables.sb, from the CLDR's JSON at base (as write_calendars
+    reads it)."""
+    tags, chain_of = json_locales()
+
+    wanted = {}
+    for tag in tags + ["und"]:
+        numbers = read_json(base, "cldr-numbers-full", "main", tag, "numbers.json")["main"][tag]["numbers"]
+        decimal = numbers["decimalFormats-numberSystem-latn"]
+        for key, found in numbers.items():
+            if key.startswith("decimalFormats-"):
+                # The library has one for all numbering systems.
+                assert all(found[w]["decimalFormat"] == decimal[w]["decimalFormat"] for w in ("short", "long")), (tag, key)
+        wanted[tag] = {"short": compact_line(decimal["short"]["decimalFormat"]),
+                       "wide": compact_line(decimal["long"]["decimalFormat"]),
+                       "money": compact_line(numbers["currencyFormats-numberSystem-latn"]["short"]["standard"])}
+
+    emitted = {}
+    runtime = lambda tag, key: next((emitted[t][key] for t in chain_of(tag) if key in emitted.get(t, {})), None)
+    for tag in sorted(wanted, key=lambda t: len(chain_of(t))):
+        emitted[tag] = {}
+        emitted[tag] = {k: line for k, line in wanted[tag].items() if runtime(tag, k) != line}
+    for tag, lines in wanted.items():
+        assert all(runtime(tag, k) == line for k, line in lines.items()), tag
+
+    write_records(base, "--compact", "CompactTables.sb",
+                  "/// The compact notation's record of the locale record at a place: the\n/// root's at 'localeRecordCount'.",
+                  "compactRecord", "compact", tags, emitted)
+
+
+# ---- Currencies' plurals and units, from the CLDR's JSON ----------------------
+
+# ECMA-402's units (its table of sanctioned single units).
+UNITS = """acre bit byte celsius centimeter day degree fahrenheit fluid-ounce foot gallon gigabit gigabyte gram
+    hectare hour inch kilobit kilobyte kilogram kilometer liter megabit megabyte meter microsecond mile
+    mile-scandinavian milliliter millimeter millisecond minute month nanosecond ounce percent petabyte pound
+    second stone terabit terabyte week yard year""".split()
+
+
+def forms_line(forms):
+    """The forms of a CLDR entry by their categories, each after the first
+    written by what it shares with it."""
+    other = forms["other"]
+    assert not set("".join(forms.values())) & set(";\n"), forms
+    items = [other]
+    for category in ("zero", "one", "two", "few", "many"):
+        form = forms.get(category, other)
+        if form != other:
+            kept = min(len(os.path.commonprefix([other, form])), 31)
+            items.append(category[0] + "0123456789ABCDEFGHIJKLMNOPQRSTUV"[kept] + form[kept:])
+    return ";".join(items)
+
+
+def counted_forms(entry, prefix):
+    return {k[len(prefix):]: v for k, v in entry.items() if k.startswith(prefix) and "-case-" not in k}
+
+
+def write_counted(base):
+    """CurrencyFormTables.sb and UnitTables.sb, from the CLDR's JSON at base
+    (as write_calendars reads it)."""
+    tags, chain_of = json_locales()
+    names = open(os.path.join(ROOT, "lib/Sable.Globalization/LocaleNameTables.sb"), encoding="utf-8").read()
+    codes = re.search(r'const nameCurrencies = """\n([^"]*)"""', names).group(1).split()
+    placed = lambda forms: {c: f.replace("{0}", "~").replace("{1}", "^") for c, f in forms.items()}
+
+    money, units = {}, {}
+    for tag in tags + ["und"]:
+        numbers = read_json(base, "cldr-numbers-full", "main", tag, "numbers.json")["main"][tag]["numbers"]
+        money[tag] = {"p": forms_line(placed(counted_forms(numbers["currencyFormats-numberSystem-latn"], "unitPattern-count-")))}
+        currencies = read_json(base, "cldr-numbers-full", "main", tag, "currencies.json")["main"][tag]["numbers"]["currencies"]
+        for code in codes:
+            entry = currencies.get(code, {})
+            forms = counted_forms(entry, "displayName-count-")
+            forms.setdefault("other", entry.get("displayName", code))
+            money[tag][code] = forms_line(forms)
+
+        found = read_json(base, "cldr-units-full", "main", tag, "units.json")["main"][tag]["units"]
+        units[tag] = {}
+        for width, letter in (("short", "s"), ("narrow", "n"), ("long", "w")):
+            entries = {k.split("-", 1)[1]: v for k, v in found[width].items() if "-" in k}
+            for unit in UNITS + [f"{a}-per-{b}" for a in UNITS for b in UNITS]:
+                entry = entries.get(unit)
+                if entry is None:
+                    assert "-per-" in unit, unit
+                    continue
+                forms = counted_forms(entry, "unitPattern-count-")
+                assert not any(set(f) & set("~^") or f.count("{0}") > 1 for f in forms.values()), (tag, unit, forms)
+                units[tag][f"{letter}.{unit}"] = forms_line(placed(forms))
+                if "perUnitPattern" in entry and "-per-" not in unit:
+                    units[tag][f"{letter}./{unit}"] = forms_line(placed({"other": entry["perUnitPattern"]}))
+            units[tag][f"{letter}.per"] = forms_line(placed({"other": found[width]["per"]["compoundUnitPattern"]}))
+
+    def emit(wanted, runtime_of):
+        emitted = {}
+        for tag in sorted(wanted, key=lambda t: len(chain_of(t))):
+            emitted[tag] = {}
+            for key, line in wanted[tag].items():
+                if runtime_of(emitted, tag, key) != line:
+                    emitted[tag][key] = line
+        for tag, lines in wanted.items():
+            assert all(runtime_of(emitted, tag, key) == line for key, line in lines.items()), tag
+        return emitted
+
+    found_in = lambda emitted, tag, key: next((emitted[t][key] for t in chain_of(tag) if key in emitted.get(t, {})), None)
+
+    def money_runtime(emitted, tag, key):
+        # A currency without a name is its code.
+        return found_in(emitted, tag, key) or key
+
+    def unit_runtime(emitted, tag, key):
+        found = found_in(emitted, tag, key)
+        return found if found is not None or key[0] != "n" else found_in(emitted, tag, "s" + key[1:])
+
+    # A unit that is per one with no pattern in a locale must not find a
+    # parent's.
+    for tag in tags:
+        for key in units["und"]:
+            assert key in units[tag] or key[2] != "/" and "-per-" not in key, (tag, key)
+    write_records(base, "--counted", "CurrencyFormTables.sb",
+                  "/// The record of currencies' names beside an amount of the locale record at\n/// a place: the root's at 'localeRecordCount'.",
+                  "currencyFormRecord", "currencyForms", tags, emit(money, money_runtime))
+    write_records(base, "--counted", "UnitTables.sb",
+                  "/// The record of units of measure of the locale record at a place: the\n/// root's at 'localeRecordCount'.",
+                  "unitRecord", "units", tags, emit(units, unit_runtime))
+
+
+if "--counted" in sys.argv:
+    write_counted(sys.argv[sys.argv.index("--counted") + 1])
+    sys.exit(0)
+
+if "--compact" in sys.argv:
+    write_compact(sys.argv[sys.argv.index("--compact") + 1])
+    sys.exit(0)
+
 if "--cldr" in sys.argv:
     write_calendars(sys.argv[sys.argv.index("--cldr") + 1])
     sys.exit(0)
@@ -752,8 +1024,6 @@ udat_toPattern = icu("udat_toPattern", INT, VP, C.c_byte, VP, INT, VP)
 udat_format = icu("udat_format", INT, VP, C.c_double, VP, INT, VP, VP)
 udat_getSymbols = icu("udat_getSymbols", INT, VP, INT, INT, VP, INT, VP)
 udat_countSymbols = icu("udat_countSymbols", INT, VP, INT)
-ucal_open = icu("ucal_open", VP, VP, INT, STR, INT, VP)
-ucal_getAttribute = icu("ucal_getAttribute", INT, VP, INT)
 unumsys_open = icu("unumsys_open", VP, STR, VP)
 unumsys_openByName = icu("unumsys_openByName", VP, STR, VP)
 unumsys_getName = icu("unumsys_getName", STR, VP)
@@ -942,10 +1212,6 @@ def locale_record(tag):
     record["dates"], record["times"], record["joins"] = date_patterns(locale)
     if any("B" in t for t in record["times"]):
         record["parts"] = day_parts(locale)
-    calendar = ucal_open(None, 0, locale.encode(), 1, ERR)
-    check("calendar")
-    first = ucal_getAttribute(calendar, 1)  # 1 is Sunday
-    record["week"] = [str((first + 5) % 7 + 1), str(ucal_getAttribute(calendar, 2))]
     zone_tree = f"icudt{VERSION}l-zone".encode()
 
     def zone(key):
@@ -1322,8 +1588,10 @@ def write_collation():
         out.append(block(name, lines(records)) + "\n")
     tag_names = list(tailored)
     var = lambda prefix, tag: prefix + "".join(p.capitalize() for p in tag.split("-"))
-    for function, what in (("collationTailoring", "strings a collation orders its own way"), ("collationReorder", "order of scripts a collation has"),
-                           ("collationSettings", "ways a collation differs in its settings")):
+    out.append(f"const collationCount = {len(tag_names)}\n\n")
+    out.append("/// The collations that are not the root's, and the ways each differs in its\n/// settings.\n")
+    out.append(block("collations", [f"{tag}={' '.join(settings[tag])}" for tag in tag_names]) + "\n")
+    for function, what in (("collationTailoring", "strings a collation orders its own way"), ("collationReorder", "order of scripts a collation has")):
         out.append(f"/// The {what}.\nfn {function}(_ tag: String) -> String? {{\n")
         cases = []
         for tag in tag_names:
@@ -1331,8 +1599,6 @@ def write_collation():
                 cases.append((tag, var("tailoring", tag)))
             elif function == "collationReorder" and tag in reorders:
                 cases.append((tag, var("reorder", tag)))
-            elif function == "collationSettings" and settings[tag]:
-                cases.append((tag, '"' + " ".join(settings[tag]) + '"'))
         out.append(matched(cases))
     for tag in tag_names:
         entries = [base32(len(s), 1) + "".join(base32(ord(c), 4) for c in s) + "".join(packed(e) for e in es)

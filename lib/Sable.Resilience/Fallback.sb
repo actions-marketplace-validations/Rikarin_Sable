@@ -20,8 +20,12 @@ final class FallbackStrategy<T>: Sendable {
             return try outcome.get()
         }
 
-        context.telemetry.report("Fallback", "OnFallback")
-        context.drop(outcome)
+        context.telemetry.report("Fallback", "OnFallback", error: outcome.error)
+        // The action may read what it replaces: a response's body, say.
+        defer {
+            context.drop(outcome)
+        }
+
         return try await action(outcome)
     }
 }

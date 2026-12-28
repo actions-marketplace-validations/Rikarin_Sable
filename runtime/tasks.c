@@ -474,6 +474,27 @@ typedef struct SableGlobals {
 static SableGlobals *all_globals;
 static SpinLock globals_lock;
 
+// A global set up on first use, linked here by its initializer: one the
+// program never reaches is named by nothing. The record is the program's own,
+// in its data, and linked once, though the global is made anew after its
+// deinit. 'next' is NULL in one not linked, and the last one's the end.
+typedef struct SableSharedGlobal {
+    void (*share)(void);
+    struct SableSharedGlobal *next;
+} SableSharedGlobal;
+
+static SableSharedGlobal last_shared_global;
+static SableSharedGlobal *shared_globals = &last_shared_global;
+
+// Called with the value stored: once there are other threads it was shared as
+// it was put there, and until then this is the only one.
+void sable_global_shared(SableSharedGlobal *global) {
+    if (!__atomic_load_n(&sable_threaded, __ATOMIC_RELAXED) && global->next == NULL) {
+        global->next = shared_globals;
+        shared_globals = global;
+    }
+}
+
 void sable_register_globals(void (*share)(void)) {
     SableGlobals *globals = malloc(sizeof *globals);
     if (globals == NULL) {
@@ -528,6 +549,10 @@ void sable_threads_begin(void) {
 
     for (SableGlobals *globals = all_globals; globals != NULL; globals = globals->next) {
         globals->share();
+    }
+
+    for (SableSharedGlobal *global = shared_globals; global != &last_shared_global; global = global->next) {
+        global->share();
     }
 
     spin_lock(&tracked_lock);
@@ -5176,6 +5201,18 @@ static void tasks_write(Buffer *out) {
 // tasks queued now, 5 taken from another worker's queue and 6 wakes of the
 // reactor (both counted only so), 7 the reactor's sources in use (sockets,
 // pipes, events), 8 the tasks suspended waiting for one and 9 those asleep.
+int64_t sable_task_statistic(int64_t which);
+
+// Counting begins, or begins again, in a program that has tasks: from how
+// many are alive now, as none was counted while it did not.
+static void tasks_count_from_now(void) {
+    int64_t alive = sable_task_statistic(1);
+    __atomic_store_n(&tasks_alive, alive, __ATOMIC_RELAXED);
+    if (alive > __atomic_load_n(&tasks_most, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&tasks_most, alive, __ATOMIC_RELAXED);
+    }
+}
+
 int64_t sable_task_statistic(int64_t which) {
     switch (which) {
         case 0:

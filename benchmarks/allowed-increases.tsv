@@ -5,14 +5,14 @@
 # (allocations, bytes, retains, releases, instructions, or * for all) and the
 # reason. A line is for the change that needs it: once that change is the
 # base, it holds nothing, and the next change removes it.
-library/matrix-invert	instructions	about 20 a matrix taken apart whose rotation nobody reads, as here: whether its axes are at right angles, which decides whether it has parts at all (#4066); where the rotation is read it takes fewer
-library/sparse-conjugate-gradient	retains	one a solve: the product b − Ax of the solution, which the report's residual is of now (#4095)
-library/sparse-conjugate-gradient	releases	one a solve: the product b − Ax of the solution, which the report's residual is of now (#4095)
-library/sparse-least-squares	instructions	one product more where a solve of 28 iterations takes 57: b − Ax of the solution, which the report's residual is of now (#4095)
-library/sparse-least-squares	retains	two a solve: the product b − Ax of the solution, which the report's residual is of now (#4095)
-library/sparse-least-squares	releases	two a solve: the product b − Ax of the solution, which the report's residual is of now (#4095)
-library/webp-encode-lossy	instructions	an alpha gradient has predictors chosen for it, which make 98 bytes of it where 644 were (#6442); allocations are fewer
-library/webp-encode	allocations	a photograph has more backward references and groups of prefix codes, which make it 10% smaller, 179,904 bytes for 199,182 (#6450)
-library/webp-encode	bytes	a photograph has more backward references and groups of prefix codes, which make it 10% smaller, 179,904 bytes for 199,182 (#6450)
-library/webp-encode	retains	a photograph has more backward references and groups of prefix codes, which make it 10% smaller, 179,904 bytes for 199,182 (#6450)
-library/webp-encode	releases	a photograph has more backward references and groups of prefix codes, which make it 10% smaller, 179,904 bytes for 199,182 (#6450)
+library/web-server-telemetry("traced", 4096)	bytes	48 a span: how many attributes, events and links it dropped, in the span and in its record (#3384)
+library/web-server-telemetry("traced", 4096)	retains	four a span: the limits its listener keeps to are asked for as it starts and as it is given an attribute (#3384)
+library/web-server-telemetry("traced", 4096)	releases	four a span: the limits its listener keeps to are asked for as it starts and as it is given an attribute (#3384)
+library/data-rows	allocations	four a connection, none a row: what asks the driver to stop its statement and remembers that it did (#6495); retains are 10,000 fewer
+library/char-set-search("make")	allocations	a set's characters outside ASCII are sorted once as it is made, in an array of their own, so that a search halves its ranges: it takes a 65th of the time (#3173)
+library/char-set-search("make")	bytes	a set's characters outside ASCII are sorted once as it is made, in an array of their own, so that a search halves its ranges: it takes a 65th of the time (#3173)
+library/char-set-search("make")	releases	a set's characters outside ASCII are sorted once as it is made, in an array of their own, so that a search halves its ranges: it takes a 65th of the time (#3173)
+library/local-stream	allocations	ten a listener, none a message: the claim it takes on its name, so that one of several that bind it at once has it (#4132)
+library/local-stream	bytes	1,584 a listener, none a message: the claim it takes on its name, so that one of several that bind it at once has it (#4132)
+library/local-stream	retains	two a listener, none a message: the claim it takes on its name, so that one of several that bind it at once has it (#4132)
+library/local-stream	releases	eleven a listener, none a message: the claim it takes on its name, so that one of several that bind it at once has it (#4132)

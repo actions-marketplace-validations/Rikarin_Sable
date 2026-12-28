@@ -59,7 +59,11 @@ used, as Apple changes its data and its license is not Unicode's.
 `tools/parent-locales.py` writes `ParentLocaleTables.sb`, the CLDR's parent
 locales (`Locale.parent`: "es-MX" falls back to "es-419"), from the CLDR's own
 `supplementalData.xml` of the same release, which it downloads (or reads from
-a directory given) as data and never runs.
+a directory given) as data and never runs. The script a region writes a
+language in where it is not the language's own (`Locale.likelyScript`:
+"zh-TW" is written in "Hant", so its parent is "zh-Hant") is what the locales'
+own data says, so it is known for the languages of `LOCALES` alone: "pa-PK"
+still falls back to "pa".
 
 The data is under the Unicode License V3, which allows copying it as long as
 its notice goes with it. Both generated files begin with the notice, and they
@@ -97,6 +101,14 @@ Node's `Intl.DisplayNames` (ICU 78, CLDR 48) for 2,100 names of locales,
 regions and currencies in every locale, 7 differ, each where CLDR 49 changed
 the name.
 
+`tools/locale-tables.py --compact <dir>` writes `CompactTables.sb` from the
+same JSON: the words of compact notation, "K" and "million", by plural
+category, for numbers and for money. It is 21 KB of literals and their
+notice. `NumberNotation.compact(_:)` holds the function that finds them and
+nothing else names it, so a program that formats a number and asks for no
+compact one has none of them: it is 0.5 KB bigger for all the options of
+§9.3, and 43 KB more once it asks for one (Windows, -O2).
+
 `tools/locale-tests.mjs` writes what Node's `Intl` — the same ICU, by another
 way than the tables — makes of 8,500 cases, to `tests/lib/Sable.Globalization/data/`,
 and the tests hold the library to it: 4,200 numbers (and read back), 2,000
@@ -110,7 +122,7 @@ as a space, which the tests allow for. The UCA's own conformance files
 - **`Locale`**: BCP 47 tags parsed and put in canonical form (case, order of
   variants, extensions and keywords, grandfathered and replaced codes);
   `fromPosix`; `current`, from `LC_ALL`, `LC_MESSAGES` and `LANG`, then what
-  macOS and Windows are set to; the `nu`, `ca`, `hc`, `co`, `kn`, `kf`, `ks`
+  macOS and Windows are set to; the `nu`, `ca`, `hc`, `fw`, `co`, `kn`, `kf`, `ks`
   and `ka` keywords.
 - **Numbers**: plain, percentages, scientific, money, for every integer and
   float, `Decimal` and `BigInt` (`LocalizableNumber`), by a `NumberFormat`, a
@@ -121,6 +133,21 @@ as a space, which the tests allow for. The UCA's own conformance files
   hands it to the type's own `parse`. It is lenient about which space or
   minus is typed and strict about where separators are: German `"1.5"` is an
   error, not 15.
+- **How many digits, and how large a number**: `NumberFormat` has the fewest
+  and most digits after the point or, instead, significant ones, a
+  `RoundingRule`, and a `notation`: `.compact()` writes "1.2M" and
+  `.compact(.Wide)` "1.2 million", with the plural form of what is written.
+  A rule other than ties to even, significant digits and compact notation
+  round the digits the number is written with, as ICU does, so that 1.005 is
+  1.01 where a half goes away from zero; the default rounds a float's exact
+  value. What a compact number's word says is read: 1,200,000 for "1.2M".
+- **Amounts by name**: `NumberFormat.unit(_:width:)` writes "5 km", "5
+  kilometers" or "90 km/h", of ECMA-402's 45 units and any of them per
+  another, and `CurrencyDisplay.name` "5.00 US dollars", each in the plural
+  the number as it is written takes; both are read back. ICU takes the plural
+  of a compact number before it is rounded, so its "1,2 tys." of 1234 is
+  followed by *kilometry*, and here by *kilometrów*. A unit is not converted
+  to the one its region measures by.
 - **Dates and times**: full, long, medium, short, CLDR patterns and
   skeletons (`DateTimeFormatter(skeleton:locale:)`: UTS #35's matching, as
   ICU's DateTimePatternGenerator does it, with the fields' lengths adjusted
@@ -130,7 +157,20 @@ as a space, which the tests allow for. The UCA's own conformance files
   Thailand): the Gregorian, Buddhist, Japanese, Republic of China, Chinese,
   Korean, Hebrew (with its numerals), Islamic (by the moon, civil, tabular,
   Umm al-Qura), Persian, Coptic, Ethiopic and Indian calendars
-  (`Calendar`), counted as ICU counts them.
+  (`Calendar`), counted as ICU counts them; a `CalendarDate` has its
+  month's and year's first days and lengths, and adds months (leap months
+  counted) and years. A time style writes the hour
+  the `hc` keyword asks for, by the locale's own pattern of the same fields
+  with that hour. An offset is read as the locale writes it or as ISO 8601
+  does, or may be left off; `r` is the Gregorian year in which the
+  calendar's year begins, and finds that year when read.
+- **Weeks**: `Locale.firstDayOfWeek` is the `fw` keyword's day, else the
+  region's (the CLDR's weekData), named or likely; `weekend` and
+  `minimumDaysInFirstWeek` are the region's as well.
+- **What a page needs**: `Locale.isRightToLeft` (by the script the tag names,
+  else the language's in its region, for every language of the CLDR's),
+  `monthNames(_:)` and `weekdayNames(_:)`, as they stand alone in the locale's
+  calendar and in three widths, `decimalSeparator` and `groupingSeparator`.
 - **`PluralRules`** (cardinal and ordinal), interpreted from the CLDR's rule
   text; **`ListFormatter`** (and, or, unit; three widths; Spanish *e*/*u* and
   Hebrew's hyphen).

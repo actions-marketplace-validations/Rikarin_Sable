@@ -174,10 +174,14 @@ public struct Locale: Hashable {
     /// ICU4X's fallback do. A tag loses its extensions first, then its
     /// variants one at a time; then the CLDR's parent where it names one
     /// ("es-MX" falls back to "es-419", "en-AU" to "en-001", "pt-AO" to
-    /// "pt-PT"), the root where the script is not the language's own
-    /// ("sr-Latn", "zh-Hant"), and else the tag without its last subtag. A
-    /// language falls back to the root, `Locale.invariant`, and the root to
-    /// none.
+    /// "pt-PT"), the script a region writes the language in where that is not
+    /// its own ("zh-TW" falls back to "zh-Hant", "sr-ME" to "sr-Latn"), the
+    /// root where the script is not the language's own ("sr-Latn",
+    /// "zh-Hant"), and else the tag without its last subtag. A language falls
+    /// back to the root, `Locale.invariant`, and the root to none.
+    ///
+    /// Which scripts are a region's is known for the languages there is data
+    /// for (`likelyScript`).
     ///
     /// ```sable
     /// var chain: String[] = []
@@ -188,6 +192,7 @@ public struct Locale: Hashable {
     /// }
     /// assert(chain == ["es-MX-u-nu-latn", "es-MX", "es-419", "es", "und"])
     /// assert(Locale.of("zh-Hant-TW")!.parent!.parent! == .invariant)
+    /// assert(Locale.of("zh-TW")!.parent!.tag == "zh-Hant" && Locale.of("zh-CN")!.parent!.tag == "zh")
     /// ```
     public var parent: Locale? {
         get {
@@ -209,8 +214,12 @@ public struct Locale: Hashable {
                 return Locale(try! LocaleTag.parse(named))
             }
 
-            if self.region != none {
+            if let place = self.region {
                 base.territory = none
+                if script == none {
+                    base.script = regionScript(language, place)
+                }
+
                 return Locale(base)
             }
 
@@ -228,6 +237,30 @@ public struct Locale: Hashable {
             }
 
             return .invariant
+        }
+    }
+
+    /// The script the locale's language is written in: the one the tag names,
+    /// else the one its region writes it in, "Hant" in Taiwan, else the
+    /// language's own; none for a language there is no data for. By the
+    /// CLDR's likely subtags, as ECMA-402's `maximize` adds it. Two tags
+    /// that differ in a script that is this one mean the same.
+    ///
+    /// ```sable
+    /// assert(Locale.of("zh")!.likelyScript == "Hans" && Locale.of("zh-HK")!.likelyScript == "Hant")
+    /// assert(Locale.of("sr-Latn")!.likelyScript == "Latn" && Locale.of("tlh")!.likelyScript == none)
+    /// ```
+    public var likelyScript: String? {
+        get {
+            if let written = script {
+                return written
+            }
+
+            if let place = self.region, let written = regionScript(language, place) {
+                return written
+            }
+
+            return languageScript(language)
         }
     }
 
@@ -273,13 +306,94 @@ public struct Locale: Hashable {
         }
     }
 
-    /// The day weeks begin on.
+    /// The day weeks begin on: the one the tag's 'fw' keyword names, else its
+    /// region's, the region it names or its language's likely one.
     ///
     /// ```sable
-    /// assert(Locale.of("en")!.firstDayOfWeek == .Sunday)
-    /// assert(Locale.of("de")!.firstDayOfWeek == .Monday)
+    /// assert(Locale.of("en")!.firstDayOfWeek == .Sunday && Locale.of("en-GB")!.firstDayOfWeek == .Monday)
+    /// assert(Locale.of("de")!.firstDayOfWeek == .Monday && Locale.of("de-US")!.firstDayOfWeek == .Sunday)
+    /// assert(Locale.of("en-GB-u-fw-sun")!.firstDayOfWeek == .Sunday)
     /// ```
-    public var firstDayOfWeek: Weekday => Weekday.of(data.items("week")[0].toInt() ?? 1) ?? Weekday.Monday
+    public var firstDayOfWeek: Weekday {
+        get {
+            if let named = keywords["fw"] {
+                if let found = weekdayOfKeyword(named) {
+                    return found
+                }
+            }
+
+            return regionFirstDay(self.region ?? likelyRegion(data))
+        }
+    }
+
+    /// The days of the week that are not worked, in order, in the locale's
+    /// region: the one it names or, for a language there is data for, its
+    /// likely one. .NET has no
+    /// such thing; Swift's `Calendar.isDateInWeekend`, ECMA-402's
+    /// `getWeekInfo().weekend`.
+    ///
+    /// ```sable
+    /// assert(Locale.of("en")!.weekend == [.Saturday, .Sunday])
+    /// assert(Locale.of("he")!.weekend == [.Friday, .Saturday] && Locale.of("fa")!.weekend == [.Friday])
+    /// ```
+    public var weekend: Weekday[] => regionWeekend(self.region ?? likelyRegion(data))
+
+    /// How many days of the year a week has at least to be its first, in the
+    /// locale's region: 4 where the weeks are ISO 8601's, else 1. .NET's
+    /// `CalendarWeekRule`, Swift's `Calendar.minimumDaysInFirstWeek`.
+    ///
+    /// ```sable
+    /// assert(Locale.of("en")!.minimumDaysInFirstWeek == 1)
+    /// assert(Locale.of("de")!.minimumDaysInFirstWeek == 4)
+    /// ```
+    public var minimumDaysInFirstWeek: Int {
+        get {
+            guard let place = self.region ?? likelyRegion(data) else {
+                return 1
+            }
+
+            return listed(regionMinimumDays, place)?.toInt() ?? 1
+        }
+    }
+
+    /// Whether the locale's language is written from right to left: in the
+    /// script the tag names, else the one the language has in its region.
+    /// Known for every language of the CLDR's, whether there is data for it
+    /// or not. .NET's `TextInfo.IsRightToLeft`, Swift's
+    /// `Locale.Language.characterDirection`; what HTML's `dir` asks for.
+    ///
+    /// ```sable
+    /// assert(Locale.of("ar")!.isRightToLeft && Locale.of("ur")!.isRightToLeft)
+    /// assert(!Locale.of("pa")!.isRightToLeft && Locale.of("pa-PK")!.isRightToLeft)
+    /// assert(!Locale.of("ar-Latn")!.isRightToLeft)
+    /// ```
+    public var isRightToLeft: Bool {
+        get {
+            if let written = script {
+                return rightToLeftScripts.splitWhitespace().contains(written)
+            }
+
+            return isRightToLeftLanguage(language, self.region)
+        }
+    }
+
+    /// What is between a number's whole digits and its fraction, in the
+    /// locale's numbering system; an amount of money may have another. .NET's
+    /// `NumberFormatInfo.NumberDecimalSeparator`.
+    ///
+    /// ```sable
+    /// assert(Locale.of("en")!.decimalSeparator == "." && Locale.of("de")!.decimalSeparator == ",")
+    /// assert(Locale.of("fa")!.decimalSeparator == "\u{66B}")
+    /// ```
+    public var decimalSeparator: String => numbers.decimal
+
+    /// What is between the groups of a number's whole digits, in the locale's
+    /// numbering system. .NET's `NumberFormatInfo.NumberGroupSeparator`.
+    ///
+    /// ```sable
+    /// assert(Locale.of("en")!.groupingSeparator == "," && Locale.of("fr")!.groupingSeparator == "\u{202F}")
+    /// ```
+    public var groupingSeparator: String => numbers.group
 
     public operator == (a: Locale, b: Locale) -> Bool {
         return a.tag == b.tag

@@ -55,8 +55,8 @@ static const char *line_string_at(const uint8_t *section, size_t size, uint64_t 
 #include "lines.c"
 #else
 // No line table is read: a backtrace's frames are named by their symbols.
-static bool frame_place(const void *at, const void *image, char *place, size_t size) {
-    (void)at, (void)image, (void)place, (void)size;
+static bool frame_place(const void *at, const void *image, char *place, size_t size, FramePlace *parts) {
+    (void)at, (void)image, (void)place, (void)size, (void)parts;
     return false;
 }
 // Nor DWARF: a stripped frame keeps no name.
@@ -164,6 +164,12 @@ void sable_register_globals(void (*share)(void)) {
     (void)share;
 }
 
+typedef struct SableSharedGlobal SableSharedGlobal;
+
+void sable_global_shared(SableSharedGlobal *global) {
+    (void)global;
+}
+
 void sable_threads_begin(void) {}
 
 // No executor: no task, no worker.
@@ -267,7 +273,8 @@ void sable_runtime_start(void) {
     standard_input_start();
     standard_output_start();
     leaks_start();
-    sable_counting = getenv("SABLE_STATS") != NULL;
+    counting_own = getenv("SABLE_STATS") != NULL;
+    sable_counting = counting_own;
     observing = tracking || sable_counting;
     hashing_start();
     tasks_start();

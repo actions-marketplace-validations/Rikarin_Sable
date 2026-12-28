@@ -1,5 +1,7 @@
 module Sable.Diagnostics.OpenTelemetry
 
+import Sable.Diagnostics
+
 /// How much of a log record is exported: so many attributes, the first
 /// ones, and so many characters of each; the rest dropped, and counted as
 /// the record's dropped_attributes_count. OpenTelemetry's LogRecordLimits
@@ -8,13 +10,14 @@ module Sable.Diagnostics.OpenTelemetry
 ///
 /// ```sable
 /// let limits = LogRecordLimits(attributeCount: 1, attributeValueLength: 2)
-/// assert(limits.cut("abc") == "ab" && LogRecordLimits().cut("abc") == "abc")
+/// assert(limits.cut(.Text("abc")) == .Text("ab") && LogRecordLimits().cut(.Text("abc")) == .Text("abc"))
 /// ```
 public struct LogRecordLimits: Sendable {
     /// The most attributes a record keeps: 128 unless set.
     public var attributeCount: Int
 
-    /// The most characters of an attribute's value; none for all of them.
+    /// The most characters of an attribute's value, or of each text in one
+    /// that is a list or a structure; none for all of them.
     public var attributeValueLength: Int?
 
     public init(attributeCount: Int = 128, attributeValueLength: Int? = none) {
@@ -23,13 +26,7 @@ public struct LogRecordLimits: Sendable {
     }
 
     /// The value as kept.
-    public fn cut(_ value: String) -> String {
-        if let length = attributeValueLength {
-            if value.count > length {
-                return value.slice(from: 0, to: length)
-            }
-        }
-
-        return value
+    public fn cut(_ value: AttributeValue) -> AttributeValue {
+        return attributeValueLength.map { value.cut(to: $0) } ?? value
     }
 }

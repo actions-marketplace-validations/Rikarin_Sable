@@ -30,8 +30,10 @@ in a suffix saying what kind of thing it is:
     union U         -> U$union                $tag (an enumeration of the cases), $payload (a C union)
     a case of it that holds U -> U.C$boxed    $box -> header, value (what the case holds)
     T?              -> T?$optional            the same; an optional class is the reference, null for none
+    String?         -> String?$some           $some (the String, null for none)
     Bool?, Char?    -> Bool?$niche            the payload, under its case's name, over $tag (an enumeration of the other
-                                              cases, values the payload never has); a union or an optional of an enum may be too
+                                              cases, values the payload never has); a union or an optional of an enum may be too,
+                                              and a union of an empty case, the null, and one that holds a String or an object
     (A) -> R        -> (A) -> R$closure       $function, $context
     any P           -> any P$existential      box (the value, in an any$box$of$T), type (its metadata), a witness table per protocol
     M.Holder<T>     -> M.Holder<T>$generic    a struct of unspecialized code's: its fields
@@ -103,13 +105,12 @@ VALUE_LIMIT = 256
 # slots, then the entries' hashes, a hole's not negative.
 DICTIONARY = "^Sable\\.Core\\.Dictionary<.*>$"
 
-# What the types of Sable.Collections are called, and which of them are
-# structs: the others are classes, whose objects say what they are.
+# What the types of Sable.Collections are called: each is a struct.
 COLLECTIONS = "Sable.Collections."
-STRUCT_COLLECTIONS = "^Sable\\.Collections\\.(BitSet|(Set|SmallVec|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary)<.*>)$"
+STRUCT_COLLECTIONS = "^Sable\\.Collections\\.(BitSet|(Set|Deque|SmallVec|PriorityQueue|OrderedSet|OrderedDictionary|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary)<.*>)$"
 # What an optional of what has elements is called, under its count shown with
 # them as that is: 'Int[]?', '[String: Int]?', 'Set<Int>?'.
-OPTIONAL_COLLECTION = "(\\[\\]|\\[:\\]|\\[\\.\\.[0-9]+\\]|^Sable\\.(Core\\.Dictionary|Collections\\.(Set|SmallVec|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary))<.*>)\\?\\$optional$"
+OPTIONAL_COLLECTION = "(\\[\\]|\\[:\\]|\\[\\.\\.[0-9]+\\]|^Sable\\.(Core\\.Dictionary|Collections\\.(Set|Deque|SmallVec|PriorityQueue|OrderedSet|OrderedDictionary|SortedSet|SortedDictionary|FrozenSet|FrozenDictionary|WeakKeyDictionary))<.*>)\\?\\$optional$"
 
 
 
@@ -206,6 +207,11 @@ def _strong_count(process, object_address):
 
 _type_cache = {}
 
+# As many as there are. Of a macOS program's debug map lldb asks the object
+# files one after another, and with any other number stops at the first that
+# has a match, however few that gives (#6464).
+ALL_MATCHES = 0xFFFFFFFF
+
 
 def _types(target):
     """The types the program has, by the names their metadata carries.
@@ -241,7 +247,7 @@ def _holders(target):
     for module in modules:
         if not module.IsValid():
             continue
-        holders = module.FindGlobalVariables(target, "sable.debug.types", 1 << 20)
+        holders = module.FindGlobalVariables(target, "sable.debug.types", ALL_MATCHES)
         for i in range(holders.GetSize()):
             yield holders.GetValueAtIndex(i)
 
@@ -1007,23 +1013,32 @@ def _active_case(valobj):
         view = DynamicView(valobj)
         return view.case, view.payload
     raw = _raw(valobj)
+    members = [f.GetName() for f in raw.GetType().GetCanonicalType().get_fields_array()]
+    if members != [raw.GetChildAtIndex(i).GetName() for i in range(raw.GetNumChildren())] and raw.GetLoadAddress() != lldb.LLDB_INVALID_ADDRESS:
+        # Of what a recognizer gave (ThrowRecognizer) lldb keeps the children it shows alone, not these: the value that is there, read again.
+        raw = _raw(raw.CreateValueFromAddress(raw.GetName() or "", raw.GetLoadAddress(), raw.GetType()))
     tag = raw.GetChildMemberWithName("$tag")
     if _canonical_name(valobj).endswith("$niche"):
-        # The others' values are all past the payload's own.
+        # The others' values are all past the payload's own; or the other's is the null, of a payload that is a pointer.
         number, empty = tag.GetValueAsUnsigned(0), {m.GetValueAsUnsigned(): m.GetName() for m in tag.GetType().GetEnumMembers()}
-        if not empty or number >= min(empty):
+        if number in empty or not empty or 0 < min(empty) <= number:
             return empty.get(number), None
         payload = raw.GetChildAtIndex(0)
-        return payload.GetName(), _provided(payload)
+        return _held_by_case(payload.GetName(), payload)
     case = tag.GetValue()
     if case is None or not any(m.GetName() == case for m in tag.GetType().GetEnumMembers()):
         return None, None
     payload = raw.GetChildMemberWithName("$payload").GetChildMemberWithName(case)
     if not payload.IsValid():
         return case, None
+    return _held_by_case(case, payload)
+
+
+def _held_by_case(case, payload):
+    """A case and its payload, out of the box that one which holds its own union is in; no case, where that is no object."""
     if _canonical_name(payload).endswith("$boxed"):
         box = _raw(payload).GetChildMemberWithName("$box")
-        if _metadata_name(valobj.GetProcess(), box.GetValueAsUnsigned(0)) is None:
+        if _metadata_name(payload.GetProcess(), box.GetValueAsUnsigned(0)) is None:
             return None, None
         payload = box.Dereference().GetChildMemberWithName("value")
     return case, _provided(payload)
@@ -1168,7 +1183,7 @@ def _value_depth(valobj):
 
 
 class ObjectProvider(object):
-    """An object's fields, as its dynamic class has them, then [strong], its reference count; a collection's elements."""
+    """An object's fields, as its dynamic class has them, then [strong], its reference count."""
 
     def get_type_name(self):
         return _type_name(self.valobj)
@@ -1186,10 +1201,6 @@ class ObjectProvider(object):
         dynamic = _metadata_name(process, address)
         info = _object_info(process, address)
         if dynamic is None or info is None:
-            return False
-        collection = _collection(self.valobj)
-        if collection is not None:
-            self.children = collection.children()
             return False
         reference = self.valobj
         made = False
@@ -1483,12 +1494,6 @@ class Collection(object):
 def _collection(valobj):
     """What a value holds that is one of the collections; None for any other."""
     name = _canonical_name(valobj)
-    if name.endswith("$ref"):
-        address = _object_address(valobj)
-        name = _metadata_name(valobj.GetProcess(), address) if address else None
-        read = _COLLECTIONS.get(name[len(COLLECTIONS):].split("$of$")[0]) if name is not None and name.startswith(COLLECTIONS) else None
-        reference = _reference_of_type(valobj, "collection", address) if read is not None else None
-        return read(_object_body(reference)) if reference is not None else None
     read = _COLLECTIONS.get(name[len(COLLECTIONS):].split("<")[0]) if re.match(STRUCT_COLLECTIONS, name) else None
     return read(_raw(valobj)) if read is not None else None
 
@@ -1646,9 +1651,6 @@ def object_summary(valobj, internal_dict):
     name = _metadata_name(process, address)
     if name is None or _object_info(process, address) is None:
         return "<invalid object at 0x%x>" % address
-    collection = _collection(raw)
-    if collection is not None:
-        return collection.summary()
     # The metadata names a generic class's instance as its symbols do,
     # Box$of$String; its type is named as Sable writes it.
     sbtype = _find_type(valobj.GetTarget(), name)
@@ -2033,13 +2035,13 @@ def tuple_summary(valobj, internal_dict):
 
 
 def some_summary(valobj, internal_dict):
-    """An optional String from a PDB, 'String?$some': none, or the string."""
+    """An optional String, 'String?$some': none, or the string."""
     held = _raw(valobj).GetChildMemberWithName("$some")
     return "none" if held.GetValueAsUnsigned(0) == 0 else string_summary(held, internal_dict)
 
 
 class SomeProvider(object):
-    """An optional String from a PDB: named 'String?', with no children of its own."""
+    """An optional String: named 'String?', with no children of its own."""
 
     def __init__(self, valobj, internal_dict):
         self.valobj = valobj
@@ -2934,7 +2936,7 @@ class _FrameScope(object):
 
     def _described_global(self, name):
         """A global as the debug information alone has it, by its last part: an optimized program's."""
-        found = self.frame.GetThread().GetProcess().GetTarget().FindGlobalVariables(name, 64)
+        found = self.frame.GetThread().GetProcess().GetTarget().FindGlobalVariables(name, ALL_MATCHES)
         if found.GetSize() > 1:
             value = self.frame.FindValue(name, lldb.eValueTypeVariableGlobal)
             # Two of one module, by their linkage names.
@@ -3335,6 +3337,10 @@ class ThrowRecognizer(object):
         value = thrown_error(frame)
         return [value] if value is not None else []
 
+    def should_hide(self, frame):
+        """Whether a backtrace leaves the frame out: no. Some lldbs ask every recognizer, and write an error for one that has no answer (#6470)."""
+        return False
+
 
 def thrown_error(frame):
     """What is thrown, in a frame of sable_will_throw's: a value named 'error'; None where it is not known."""
@@ -3457,6 +3463,13 @@ class Tasks(object):
         return _word(self.process, task + self.parent), False
 
 
+def _unboxed(child):
+    """A variable that a closure captured to change it is in a box: what that holds; any other as it is."""
+    if _canonical_name(child).startswith(("Box$of$", "Box<")) and _object_address(child) != 0:
+        return _object_body(child).GetChildMemberWithName("value")
+    return child
+
+
 class AsyncCall(object):
     """A call to an async function that is not finished: its function, where it is, and its variables."""
 
@@ -3527,13 +3540,20 @@ class AsyncCall(object):
             name, _, states = (child.GetName() or "").partition("@")
             if name.startswith("$") or states and not (self.states and all(str(k) in states.split(",") for k in self.states)):
                 continue
-            # One a closure captures is in a box.
-            if _canonical_name(child).startswith(("Box$of$", "Box<")) and _object_address(child) != 0:
-                child = _object_body(child).GetChildMemberWithName("value")
-            elif (child.GetType().GetCanonicalType().GetName() or "").endswith("$indirect"):
+            child = _unboxed(child)
+            if (child.GetType().GetCanonicalType().GetName() or "").endswith("$indirect"):
                 child = self._indirect(child)
             if child is not None and child.IsValid():
                 named[name] = child.Clone(name)
+        # What a closure captured, where the closure's context has it: a local of the same name hides it.
+        captures = self.value.GetChildMemberWithName("$captures")
+        if captures.IsValid() and captures.GetValueAsUnsigned(0) != 0:
+            captured = captures.Dereference()
+            for i in range(captured.GetNumChildren()):
+                child = _unboxed(captured.GetChildAtIndex(i))
+                name = captured.GetChildAtIndex(i).GetName() or ""
+                if name not in named and child.IsValid():
+                    named[name] = child.Clone(name)
         return list(named.values())
 
     def _indirect(self, child):

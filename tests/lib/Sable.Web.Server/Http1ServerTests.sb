@@ -1285,3 +1285,35 @@ fn aBodyReadAheadIsReadWholeAfterwards() async throws {
     raw.close()
     await running.stop()
 }
+
+@test
+fn theDebugTextOfARequestHasNoCredentials() {
+    let request = HttpServerRequest(.get, "/", headers: HttpHeaders([HttpField("Authorization", "Bearer s3cret"), HttpField("Accept", "*/*")]))
+    for text in ["\(request:?)", "\(request)"] {
+        expect(text.contains("name: \"Authorization\", value: \"***\"") && text.contains("*/*") && !text.contains("s3cret"), text)
+    }
+
+    expect(request.headers["Authorization"] == "Bearer s3cret")
+}
+
+// #6478
+@test
+fn theDebugTextOfARequestHasNotThePasswordOfItsTarget() {
+    let request = HttpServerRequest(.get, "http://u:s3cret@h/x?y")
+    for text in ["\(request:?)", "\(request)"] {
+        expect(text.contains("target: \"http://***@h/x?y\"") && !text.contains("s3cret"), text)
+    }
+
+    expect(request.target == "http://u:s3cret@h/x?y")
+}
+
+// #6516
+@test
+fn theDebugTextOfARequestHasNotTheValuesOfItsQuery() {
+    let request = HttpServerRequest(.get, "/users/@me?access_token=s3cret&page=2", headers: HttpHeaders([HttpField("Referer", "https://h/?code=s3cret")]))
+    for text in ["\(request:?)", "\(request)"] {
+        expect(text.contains("target: \"/users/@me?access_token=***&page=***\"") && !text.contains("s3cret"), text)
+    }
+
+    expect(request.query == "access_token=s3cret&page=2")
+}

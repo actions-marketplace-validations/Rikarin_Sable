@@ -223,13 +223,15 @@ struct LoweringHandler {
 
 /// What leaving a scope does, last first (src/Sable.SIL/SilGen.cs:6066):
 /// runs a deferred body, destroys a local's slot, ends an 'async let'
-/// (SilGen.Tasks.cs:500, AsyncLetEnd), or gives a region block's frame back
-/// to its region (SilGen.cs:6100, RegionEnd).
+/// (SilGen.Tasks.cs:500, AsyncLetEnd), gives a region block's frame back
+/// to its region (SilGen.cs:6100, RegionEnd), or goes back to where the task
+/// ran before it hopped to an actor (onActorFor), given as an 'Int'.
 union ScopeCleanup {
     Deferred(BoundStatement)
     Slot(AllocStackInst)
     AsyncLetEnd(AllocStackInst)
     RegionEnd(AllocStackInst)
+    HopBack(SilValue)
 }
 
 /// A type parameter's witness table for a protocol, in unspecialized code.
@@ -271,6 +273,10 @@ final class FunctionLowering {
     }
 
     // ---- SilGen.cs ----------------------------------------------------------
+
+    /// Why the function traps as it starts: a closure that cannot be called
+    /// while compiling, lowered with no body for code run there.
+    var refusal: String? = none
 
     /// In a closure's code, its context, as the class it is.
     var context: SilValue? = none
